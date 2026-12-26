@@ -1,29 +1,31 @@
-import { useEffect, useMemo, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
-import { accessApi } from "../api/access";
-import { ApiError } from "../api/client";
-import { approvalsApi } from "../api/approvals";
-import { dashboardApi } from "../api/dashboard";
-import { heartbeatsApi } from "../api/heartbeats";
-import { issuesApi } from "../api/issues";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { sidebarBadgesApi } from "../api/sidebarBadges";
+import type { InboxDismissal } from "@paperclipai/shared";
+import { isTransientError } from "../api/errors";
+import { inboxDismissalsApi } from "../api/inboxDismissals";
 import { queryKeys } from "../lib/queryKeys";
 import {
-  computeInboxBadgeData,
-  getRecentTouchedIssues,
-  loadDismissedInboxItems,
-  saveDismissedInboxItems,
-  getUnreadTouchedIssues,
-} from "../lib/inbox";
+  useLocalInboxArchiveIssueIds,
+} from "../lib/inboxArchiveCache";
+import { useChatInitialLoadSettled } from "./useChatInitialLoadSettled";
+import { usePublishSharedQueryData, useSharedPollingQuery } from "./useSharedPolling";
+import {
+  buildInboxDismissedAtByKey,
+  loadDismissedInboxAlerts,
+  saveDismissedInboxAlerts,
+  loadReadInboxItems,
+  saveReadInboxItems,
+  READ_ITEMS_KEY,
+} from "../lib/inbox-storage";
 
-const INBOX_ISSUE_STATUSES = "backlog,todo,in_progress,in_review,blocked,done";
-
-export function useDismissedInboxItems() {
-  const [dismissed, setDismissed] = useState<Set<string>>(loadDismissedInboxItems);
+export function useDismissedInboxAlerts() {
+  const [dismissed, setDismissed] = useState<Set<string>>(loadDismissedInboxAlerts);
 
   useEffect(() => {
     const handleStorage = (event: StorageEvent) => {
       if (event.key !== "paperclip:inbox:dismissed") return;
-      setDismissed(loadDismissedInboxItems());
+      setDismissed(loadDismissedInboxAlerts());
     };
     window.addEventListener("storage", handleStorage);
     return () => window.removeEventListener("storage", handleStorage);
@@ -33,7 +35,7 @@ export function useDismissedInboxItems() {
     setDismissed((prev) => {
       const next = new Set(prev);
       next.add(id);
-      saveDismissedInboxItems(next);
+      saveDismissedInboxAlerts(next);
       return next;
     });
   };
@@ -41,68 +43,184 @@ export function useDismissedInboxItems() {
   return { dismissed, dismiss };
 }
 
-export function useInboxBadge(companyId: string | null | undefined) {
-  const { dismissed } = useDismissedInboxItems();
+const NO_DISMISSALS: InboxDismissal[] = [];
 
-  const { data: approvals = [] } = useQuery({
-    queryKey: queryKeys.approvals.list(companyId!),
-    queryFn: () => approvalsApi.list(companyId!),
+/**
+ * `fallback` is a saved list for this company (see
+ * `lib/inbox-mine-reveal-sources.ts`). It stands in until the server answers,
+ * and after a transient failure. While it does, `isLoading` is false and
+ * `hasServerData` is false.
+ */
+export function useInboxDismissals(
+  companyId: string | null | undefined,
+  options: { fallback?: InboxDismissal[] | null } = {},
+) {
+  const queryClient = useQueryClient();
+  const queryKey = companyId
+    ? queryKeys.inboxDismissals(companyId)
+    : ["inbox-dismissals", "__disabled__"] as const;
+
+  const { data, isLoading: isQueryLoading, error } = useQuery({
+    queryKey,
+    queryFn: () => inboxDismissalsApi.list(companyId!),
     enabled: !!companyId,
   });
+  const usesFallback = data === undefined && !!options.fallback && (!error || isTransientError(error));
+  const dismissals = data ?? (usesFallback ? options.fallback! : NO_DISMISSALS);
+  const isLoading = isQueryLoading && !usesFallback;
 
-  const { data: joinRequests = [] } = useQuery({
-    queryKey: queryKeys.access.joinRequests(companyId!),
-    queryFn: async () => {
-      try {
-        return await accessApi.listJoinRequests(companyId!, "pending_approval");
-      } catch (err) {
-        if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
-          return [];
-        }
-        throw err;
-      }
+  const dismissMutation = useMutation({
+    mutationFn: ({ itemKey, fingerprint }: { itemKey: string; fingerprint?: string }) =>
+      inboxDismissalsApi.dismiss(companyId!, itemKey, fingerprint),
+    onMutate: async ({ itemKey, fingerprint }) => {
+      if (!companyId) return { previous: [] as typeof dismissals };
+      await queryClient.cancelQueries({ queryKey });
+      // Start from what the page shows: saved dismissals stand in until the
+      // first read answers, and must not be dropped by this write or its rollback.
+      const previous = queryClient.getQueryData<typeof dismissals>(queryKey)
+        ?? (usesFallback ? options.fallback! : NO_DISMISSALS);
+      const now = new Date();
+      queryClient.setQueryData(queryKey, [
+        {
+          id: `optimistic:${itemKey}`,
+          companyId,
+          userId: "me",
+          itemKey,
+          dismissedAt: now,
+          fingerprint: fingerprint ?? null,
+          createdAt: now,
+          updatedAt: now,
+        },
+        ...previous.filter((dismissal) => dismissal.itemKey !== itemKey),
+      ]);
+      return { previous };
     },
-    enabled: !!companyId,
-    retry: false,
+    onError: (_error, _variables, context) => {
+      if (!context) return;
+      queryClient.setQueryData(queryKey, context.previous);
+    },
+    onSettled: () => {
+      if (!companyId) return;
+      invalidateDismissalConsumers();
+    },
   });
 
-  const { data: dashboard } = useQuery({
-    queryKey: queryKeys.dashboard(companyId!),
-    queryFn: () => dashboardApi.summary(companyId!),
-    enabled: !!companyId,
+  function invalidateDismissalConsumers() {
+    if (!companyId) return;
+    queryClient.invalidateQueries({ queryKey });
+    queryClient.invalidateQueries({ queryKey: queryKeys.sidebarBadges(companyId) });
+    // The attention feed derives its rows from server-side dismissals, so any
+    // dismiss/snooze/restore must re-pull it to keep the queue and curtains in sync.
+    queryClient.invalidateQueries({ queryKey: queryKeys.attention(companyId) });
+  }
+
+  const snoozeMutation = useMutation({
+    mutationFn: ({ itemKey, snoozedUntil, fingerprint }: { itemKey: string; snoozedUntil: string; fingerprint?: string }) =>
+      inboxDismissalsApi.snooze(companyId!, itemKey, snoozedUntil, fingerprint),
+    onSettled: invalidateDismissalConsumers,
   });
 
-  const { data: touchedIssues = [] } = useQuery({
-    queryKey: queryKeys.issues.listTouchedByMe(companyId!),
-    queryFn: () =>
-      issuesApi.list(companyId!, {
-        touchedByUserId: "me",
-        status: INBOX_ISSUE_STATUSES,
-      }),
-    enabled: !!companyId,
+  const restoreMutation = useMutation({
+    mutationFn: ({ itemKey }: { itemKey: string }) => inboxDismissalsApi.restore(companyId!, itemKey),
+    onSettled: invalidateDismissalConsumers,
   });
 
-  const unreadIssues = useMemo(
-    () => getUnreadTouchedIssues(getRecentTouchedIssues(touchedIssues)),
-    [touchedIssues],
+  const dismissedAtByKey = useMemo(
+    () => buildInboxDismissedAtByKey(dismissals),
+    [dismissals],
   );
 
-  const { data: heartbeatRuns = [] } = useQuery({
-    queryKey: queryKeys.heartbeats(companyId!),
-    queryFn: () => heartbeatsApi.list(companyId!),
-    enabled: !!companyId,
-  });
-
-  return useMemo(
-    () =>
-      computeInboxBadgeData({
-        approvals,
-        joinRequests,
-        dashboard,
-        heartbeatRuns,
-        unreadIssues,
-        dismissed,
-      }),
-    [approvals, joinRequests, dashboard, heartbeatRuns, unreadIssues, dismissed],
+  // Stable identities (react-query keeps `mutate` referentially stable) so
+  // consumers can hand these to memoized rows without breaking memoization.
+  const dismissMutate = dismissMutation.mutate;
+  const snoozeMutate = snoozeMutation.mutate;
+  const restoreMutate = restoreMutation.mutate;
+  const dismiss = useCallback(
+    (itemKey: string, fingerprint?: string) => dismissMutate({ itemKey, fingerprint }),
+    [dismissMutate],
   );
+  const snooze = useCallback(
+    (itemKey: string, snoozedUntil: string, fingerprint?: string) =>
+      snoozeMutate({ itemKey, snoozedUntil, fingerprint }),
+    [snoozeMutate],
+  );
+  const restore = useCallback((itemKey: string) => restoreMutate({ itemKey }), [restoreMutate]);
+
+  return {
+    dismissals,
+    isLoading,
+    hasServerData: data !== undefined,
+    error,
+    dismissedAtByKey,
+    dismiss,
+    snooze,
+    restore,
+    isPending: dismissMutation.isPending || snoozeMutation.isPending || restoreMutation.isPending,
+  };
+}
+
+export function useReadInboxItems() {
+  const [readItems, setReadItems] = useState<Set<string>>(loadReadInboxItems);
+
+  useEffect(() => {
+    const handleStorage = (event: StorageEvent) => {
+      if (event.key !== READ_ITEMS_KEY) return;
+      setReadItems(loadReadInboxItems());
+    };
+    window.addEventListener("storage", handleStorage);
+    return () => window.removeEventListener("storage", handleStorage);
+  }, []);
+
+  const markRead = (id: string) => {
+    setReadItems((prev) => {
+      const next = new Set(prev);
+      next.add(id);
+      saveReadInboxItems(next);
+      return next;
+    });
+  };
+
+  const markUnread = (id: string) => {
+    setReadItems((prev) => {
+      const next = new Set(prev);
+      next.delete(id);
+      saveReadInboxItems(next);
+      return next;
+    });
+  };
+
+  return { readItems, markRead, markUnread };
+}
+
+export function useInboxBadge(companyId: string | null | undefined) {
+  const locallyArchivedIssueIds = useLocalInboxArchiveIssueIds(companyId);
+  const chatChromeReady = useChatInitialLoadSettled();
+  const badgeQueryKey = queryKeys.sidebarBadges(companyId ?? "__disabled__");
+  const sharedBadges = useSharedPollingQuery({
+    companyId,
+    resourceKey: "inbox-badge",
+    queryKey: badgeQueryKey,
+    enabled: !!companyId && chatChromeReady,
+  });
+  const { data: badges, dataUpdatedAt } = useQuery({
+    queryKey: badgeQueryKey,
+    queryFn: () => sidebarBadgesApi.get(companyId!),
+    enabled: !!companyId && chatChromeReady,
+    refetchOnWindowFocus: false,
+    staleTime: 30_000,
+  });
+  usePublishSharedQueryData(sharedBadges, badges, dataUpdatedAt);
+
+  return useMemo(() => {
+    const unreadIssueIds = badges?.unreadIssueIds ?? [];
+    const archivedUnread = unreadIssueIds.filter((id) => locallyArchivedIssueIds.has(id)).length;
+    return {
+      inbox: Math.max(0, (badges?.inbox ?? 0) - archivedUnread),
+      approvals: badges?.approvals ?? 0,
+      failedRuns: badges?.failedRuns ?? 0,
+      joinRequests: badges?.joinRequests ?? 0,
+      mineIssues: unreadIssueIds.length - archivedUnread,
+      alerts: 0,
+    };
+  }, [badges, locallyArchivedIssueIds]);
 }

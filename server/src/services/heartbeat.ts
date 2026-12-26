@@ -1,1299 +1,4043 @@
+import { registerHeldPreparationResumer } from "./interrupted-preparation-hold-settlement.js";
+import { getRegisteredPluginWorkerManager } from "./plugin-worker-registry.js";
+import { antigravitySwarmQuotaScope } from "./antigravity-swarm.js";
+import { registerCompletedTurnCleanupResumer } from "./native-runtime/completed-turn-cleanup-hold-settlement.js";
+import { endStorageOutageWaitOn, reportStorageOutageWaitsTo, runInOwnStorageScope } from "../storage/storage-unavailable.js";
+import { createStorageWaitNotice } from "./heartbeat/storage-wait-notice.js";
+import { createStalledQueuedRunCancel } from "./heartbeat/stalled-queued-run.js";
+import { resolveProviderApiPlacement } from "./native-runtime/provider-api-placement.js";
+import { isProcessRunAdmissionClosed } from "./heartbeat/run-admission.js";
+import { isYieldingRunStarts, refreshRunStartYieldIfStale, RUN_START_YIELD_RECHECK_MS, type RunStartHandover } from "./run-start-handover.js";
+import type { StopInvocationOptions } from "./heartbeat/run-control.js";
+import { isContextCompactionRun } from "./context-compaction.js";
+import { isUnstartedTaskQuestionAnswer } from "./unstarted-task-question-answer.js";
+import { agentBlockingQuestionState } from "./blocked-question-answer.js";
+import { isVerifiedDependencyInteractionResponse } from "./queued-interaction-response.js";
+import { registerDeferredReceiptWork } from "./heartbeat/deferred-receipt-work.js";
+import { registerProviderLimitResumeWork, type PrepareChatRetry } from "./native-runtime/provider-limit-resume.js";
+import { reconcileTaskChatRetryReceipts } from "./task-retry.js";
+import { registerIssueRecoveryWork } from "./recovery/work.js";
+import type { RunDispatchScope } from "./run-dispatch-notifications.js";
+import { registerQueuedRunDispatchWork, registerRunDispatchWork, registerScheduledRetryDispatchWork } from "./heartbeat/dispatch-work.js";
+import { listUndispatchedQueuedRuns } from "./queued-run-dispatch-liveness.js";
+import { NATIVE_RETAINED_OWNER_WAIT } from "./native-runtime/native-controller-recovery.js";
+import { describeFailedAttachment } from "./native-runtime/remote-warm-session-recovery.js";
+import { createProviderLimitWait } from "./heartbeat/provider-limit-wait.js";
+import { externalConversationSettlementWork } from "./external-conversation-settlement-work.js";
+import { nativeRecoveryNoticeWork } from "./native-runtime/native-recovery-notice-work.js";
+import { nativeRunProjectionWork } from "./native-runtime/native-run-projection-work.js";
+import { nativeResultCommitWork } from "./native-runtime/native-result-commit-work.js";
+import { nativeStatusReassessmentWork } from "./native-runtime/native-status-reassessment-work.js";
+import { publishStoppedNativeSession } from "./native-runtime/native-stopped-session-publication.js";
+import type { NativeTaskSessionPublicationContext } from "./native-runtime/native-task-session-publication.js";
+import { registerNativeReviewResponseWork } from "./native-runtime/native-review-response-work.js";
+import { registerNativeResponsePresentationWork } from "./native-runtime/native-response-presentation-work.js";
+import { registerNativePendingEffectWork } from "./native-runtime/native-pending-effect-work.js";
+import { registerUnsafeWorkspaceExportWork } from "./native-runtime/native-workspace-export-recovery.js";
+import { registerAutomaticCompletionReviewWork } from "./native-runtime/automatic-completion-reviews.js";
+import { registerObsoletePolicyReviewWork } from "./native-runtime/obsolete-policy-reviews.js";
+import { registerCancelledWorkspacePreservationWork } from "./native-runtime/native-failed-workspace-recovery.js";
+import { readUpgradeReadiness } from "./heartbeat/upgrade-readiness.js";
+import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
+import { writeExecutionControl } from "./execution-control-notifications.js";
+import { readFreshWorkspaceReadiness, verifyRetryWorkspace, type ContinuationReadiness } from "./fresh-workspace-continuation.js";
+import { settleFailedNativeRecoveryPreparation } from "./native-runtime/native-recovery-preparation-failure.js";
+import { promptInjectionPreventionService } from "./prompt-injection-prevention.js";
+import { responsibilitySummaryModelGenerator } from "./responsibility-summary-generator.js";
+import { createHeartbeatAgentStatus } from "./heartbeat/agent-status.js";
+import { heartbeatExternalProvider, nativeRuntimeHasInstructionFilesystem } from "./heartbeat/external-provider.js";
+import { recordLegacyPreparationSettlement, recordLegacyProcessSettlement, recoverLegacyProcessSettlement } from "./heartbeat/legacy-process-settlement.js";
+import { hasStoppedLocalProcessTree, legacyAdapterNeedsLocalProcessSettlement } from "./heartbeat/process-settlement.js";
+import { dotRunnerBroker } from "./dot-runner-broker.js";
+import { attemptClass, readRunInputClass } from "./heartbeat/run-history.js";
+import { recordRunHistory, withRunExecutionTiming, measureRunPhase, measureWorkspaceSyncPhase, isWorkspaceSyncDetailPhase, drainRunPreparationPhases } from "./execution-preparation-timing.js";
+import { createHeartbeatPreparationTiming } from "./heartbeat/preparation-timing.js";
+import { beginRunStartupStages, endRunStartup, finishRunStartupStages } from "./run-startup-stage.js";
+import { createHeartbeatInstructionCopyRelease, createHeartbeatInstructionWorkingCopy } from "./heartbeat/instruction-working-copy.js";
+import { AgentDirectoryPreparationDeferral, deferRunForBusyAgentDirectory, prepareWithAgentDirectoryDeferral, REATTACH_AGENT_DIRECTORY_WAIT_MS } from "./heartbeat/agent-directory-busy.js";
+import { preparePredecessorRetirementFallback } from "./heartbeat/predecessor-retirement-fallback.js";
+import { prepareHeartbeatRuntimeServiceIntents, startHeartbeatRuntimeServices, recordHeartbeatAdapterRuntimeServices } from "./heartbeat/runtime-services.js";
+import { bindHeartbeatRunnerHomeMode, buildHeartbeatWorkspaceConfiguration, prepareHeartbeatExecutionConfiguration } from "./heartbeat/execution-configuration.js";
+import { prefetchHeartbeatWarmExecutionConfiguration, type WarmPrepareSpeculation } from "./heartbeat/warm-prepare-speculation.js";
+import { defaultWarmTurnPrepareCache, type WarmTurnEarlyFingerprintPrefetch } from "./heartbeat/warm-turn-prepare-cache.js";
+import {
+  createAgentPrewarmCoordinator,
+  type AgentPrewarmCoordinator,
+  type AgentPrewarmRequest,
+} from "./heartbeat/agent-prewarm.js";
+import { adoptsLiveRemoteRunner } from "./heartbeat/live-runner-adoption.js";
+import { createRunLogWriterAuthority } from "./heartbeat/run-log-authority.js";
+import { watchShutdownHandoff } from "./heartbeat/shutdown-handoff.js";
+import { createHeartbeatRunOutput } from "./heartbeat/run-output.js";
+import { readRecoverableRunLog } from "./native-runtime/native-run-log-recovery.js";
+import { observabilitySecretValues } from "@paperclipai/adapter-utils/agent-observability";
+import { prepareHeartbeatSession, resolveHeartbeatAdapterSession } from "./heartbeat/session-preparation.js";
+import { runContentDeleted } from "./tool-access/connections/run-session-reset.js";
+import { prepareHeartbeatTaskContext } from "./heartbeat/task-context.js";
+import { applyConcurrentWorkspaceNoteToContext, executeParallelTaskAndEnvironmentPreparation, selectHeartbeatEnvironment, resolveSshAuthenticationBeforeRouting } from "./heartbeat/environment-selection.js";
+import { reconcileMuseNativeTerminalRun } from "./native-runtime/muse-terminal-reconciliation.js";
+import { prepareHeartbeatWorkspace, RetryWorkspaceRefused } from "./heartbeat/workspace-preparation.js";
+import { nativeRecoveryClaimRelinquished, ownNativeExecutionLeaseLapsed, releaseLapsedNativeRestartClaim } from "./native-runtime/native-execution-lease.js";
+import { executeHeartbeatRuntime, NativeSessionResumeScheduledError, NativeWorkspaceFinalizeScheduledError } from "./heartbeat/runtime-execution.js";
+import { preserveNativeFailedWorkspace } from "./native-runtime/native-failed-workspace-recovery.js";
+import { startOverdueWorkspaceRecovery } from "./workspace-recovery.js";
+import { nativeRunHasNoWorkspaceAccess } from "./workspace-restore-recovery-state.js";
+import { prepareAndSelectHeartbeatRuntime } from "./heartbeat/runtime-selection.js";
+import { createHeartbeatRunCompletion } from "./heartbeat/run-completion.js";
+import { crashPoint } from "@paperclipai/shared/crash-points";
+export {
+  MAX_TURN_CONTINUATION_WAKE_REASON,
+  parseSandboxProviderPluginNotReadyFailureMessage,
+  isConfigurationIncompleteFailedRun,
+  isWorkspaceSyncConflictFailure,
+} from "./heartbeat/run-completion.js";
+import {
+  createHeartbeatScheduling,
+  formatIssueIdentifierLink,
+} from "./heartbeat/scheduling.js";
+import { canApplyTaskWorkspaceSelectionAtAdmission, taskWorkspaceRuntimeSelectionEnabled } from "./execution-workspace-policy.js";
+import { agentExecutionStopBlocker } from "./agent-execution-stop.js";
+import {
+  cancelHeartbeatNativeRun,
+  terminateHeartbeatRunProcess,
+  providerResourceDispositionForTerminalRun,
+  createHeartbeatRunControl,
+  type CancelRunOptions,
+} from "./heartbeat/run-control.js";
+export {
+  leaseReleaseStatusForRunStatus,
+  providerResourceDispositionForTerminalRun,
+  cancelHeartbeatNativeRun,
+} from "./heartbeat/run-control.js";
+import {
+  isHeartbeatRunTerminalStatus,
+  decorateHeartbeatRunRuntimeStatus,
+  createHeartbeatLifecycle,
+  persistHeartbeatRunProcessMetadata,
+  retryTransientRunWrite,
+} from "./heartbeat/run-lifecycle.js";
+export {
+  redactDetectedSuccessfulRunProgressSummaryForBoard,
+  redactSuccessfulRunHandoffEvidence,
+  persistHeartbeatRunProcessMetadata,
+  resolveSkillTestRunCompletionForHeartbeatOutcome,
+} from "./heartbeat/run-lifecycle.js";
+import {
+  shouldDeferFollowupWakeForSameIssue,
+  shouldQueueFollowupForRunningIssueWake,
+  DEFERRED_WAKE_CONTEXT_KEY,
+  createHeartbeatQueue,
+  notifyOtherAgentsQueuedOnSettledIssue,
+  unsavedWakeAdmissionCount,
+} from "./heartbeat/queue.js";
+export {
+  shouldDeferFollowupWakeForSameIssue,
+  shouldQueueFollowupForRunningIssueWake,
+} from "./heartbeat/queue.js";
+import {
+  isProcessAlive,
+  createHeartbeatRecovery,
+} from "./heartbeat/recovery.js";
+import {
+  failedPreparationOwnsBoundedRetry,
+  failedRunRetryBudgetSpent,
+  isWorkspaceBusyDeferral,
+  createHeartbeatRetries,
+} from "./heartbeat/retries.js";
+export {
+  BOUNDED_TRANSIENT_HEARTBEAT_RETRY_DELAYS_MS,
+  WORKSPACE_BUSY_RETRY_WAKE_REASON,
+  WORKSPACE_BUSY_ERROR_CODE,
+  WORKSPACE_BUSY_RETRY_BASE_DELAY_MS,
+  WORKSPACE_BUSY_RETRY_JITTER_MS,
+  WORKSPACE_BUSY_HOLDER_STALE_AFTER_MS,
+  type SharedWorkspaceHolder,
+  WorkspaceBusyDeferral,
+  computeWorkspaceBusyRetryDelayMs,
+  computeBoundedTransientHeartbeatRetrySchedule,
+} from "./heartbeat/retries.js";
+import {
+  EXECUTION_REVIEW_PARTICIPANT_RECOVERY_WAKE_REASON,
+  deriveTaskKeyWithHeartbeatFallback,
+  getAdapterSessionCodec,
+  shouldResetTaskSessionForWake,
+  normalizeSessionParams,
+  normalizeResumeParamsForAdapter,
+  truncateDisplayId,
+  resolveLedgerScopeForRun,
+  resolveNextSessionState,
+  resolveCacheAdjustedCostUsd,
+  resolveLedgerCostStatus,
+  createHeartbeatRunState,
+} from "./heartbeat/run-state.js";
+export {
+  summarizeHeartbeatRunContextSnapshot,
+  summarizeHeartbeatRunListResultJson,
+  normalizeBilledCostCents,
+  resolveLedgerCostStatus,
+  resolveCacheAdjustedCostUsd,
+  resolveLedgerScopeForRun,
+  buildExplicitResumeSessionOverride,
+  normalizeAdapterRunUsage,
+  parseSessionCompactionPolicy,
+  deriveTaskKeyWithHeartbeatFallback,
+  shouldResetTaskSessionForWake,
+  describeSessionResetReason,
+  normalizeSessionParams,
+  resolveNextSessionState,
+} from "./heartbeat/run-state.js";
+
+import {
+  ConfigurationIncompleteFailure,
+  classifyManagedProjectAuthFailure,
+  deriveTaskKey,
+  type WakeupOptions,
+  mergeCoalescedContextSnapshot,
+  PAPERCLIP_EXTERNAL_CHAT_EXECUTION_BOUND_KEY,
+  PAPERCLIP_HARNESS_CHECKOUT_KEY,
+  attestReviewedExternalChatRun,
+  resolveAcceptedPlanWakeRoutingDecision,
+  clearInteractionContinuationWakeContext,
+  PAPERCLIP_WAKE_PAYLOAD_KEY,
+  MANAGED_GITHUB_TOKEN_KEYS,
+  configuredPaperclipApiBaseUrl,
+  createHeartbeatRunPreparation,
+} from "./heartbeat/run-preparation.js";
+export {
+  ConfigurationIncompleteFailure,
+  resolveExecutionRunAdapterConfig,
+  extractMentionedSkillIdsFromSources,
+  applyRunScopedMentionedSkillKeys,
+  revokeHeartbeatRunGatewayTokens,
+  buildPaperclipRuntimeMcpServers,
+  createManagedMcpRunConfig,
+  mergeCoalescedContextSnapshot,
+  resolveExternalChatWakeProvider,
+  attestReviewedExternalChatRun,
+  buildPaperclipWakePayload,
+} from "./heartbeat/run-preparation.js";
+import {
+  resolveRuntimeSessionParamsForWorkspace,
+  buildRunWorkspaceHints,
+  buildReferencedProjectRunObservability,
+  assertGitSensitiveAdapterWorkspaceValid,
+  createHeartbeatWorkspaceResolver,
+} from "./heartbeat/workspaces.js";
+export {
+  WorkspaceValidationFailure,
+  requiresPushCapabilityPreflight,
+  applyPersistedExecutionWorkspaceConfig,
+  mergeExecutionWorkspaceMetadataForPersistence,
+  resolveExecutionWorkspaceBranchOwnership,
+  stripWorkspaceRuntimeFromExecutionRunConfig,
+  preflightLowTrustWorkspaceIsolation,
+  resolveWorkspaceAfterLowTrustPreflight,
+  ensureManagedProjectWorkspace,
+  prepareProjectRepositoryWorkspaces,
+  type ResolveAdditionalProjectWorkspaceDeps,
+  resolveAdditionalProjectWorkspace,
+  assertGitWorktreeBaseWorkspaceReady,
+  assertPushCapabilityCheckoutValid,
+  reconcileReusedExecutionWorkspaceProjectWorkspaceId,
+  assertGitSensitiveAdapterWorkspaceValid,
+  type ResolvedAdditionalWorkspace,
+  type WorkspaceMaterializationFailure,
+  type ResolvedWorkspaceForRun,
+  buildAnchorFallbackWorkspaceNotes,
+  buildRunWorkspaceHints,
+  prioritizeProjectWorkspaceCandidatesForRun,
+  MULTI_PROJECT_WORKSPACE_SYNC_ENV,
+  isMultiProjectWorkspaceSyncEnabled,
+  isRemoteExecutionEnvironmentDriver,
+  MULTI_PROJECT_WORKSPACE_SYNC_REMOTE_ENV,
+  isMultiProjectWorkspaceSyncRemoteEnabled,
+  isConfinedRemoteStagingDriver,
+  MAX_RUN_REFERENCED_ADDITIONAL_PROJECTS,
+  MAX_RUN_REFERENCED_CANDIDATE_EVALUATIONS,
+  type RunReferencedProject,
+  type ReferencedProjectFailureReason,
+  type ReferencedProjectFailure,
+  type ResolvedRunReferencedProjects,
+  type ResolveRunReferencedProjectsOptions,
+  resolveRunReferencedProjects,
+  type ResolveAdditionalRunWorkspacesOptions,
+  resolveAdditionalRunWorkspaces,
+  type ReferencedProjectRunObservability,
+  buildReferencedProjectRunObservability,
+  resolveRuntimeSessionParamsForWorkspace,
+  type EffectiveRunWorkspaceConfigMetadata,
+  type ExecutionWorkspaceReuseRequestForIssue,
+  resolveNativeRecoveryExecutionWorkspaceBinding,
+  resolveExecutionWorkspaceReuseRequestForIssue,
+  resolveExecutionWorkspaceReuseProvisioningPolicy,
+  provisionExecutionWorkspaceForFreshnessDecision,
+  buildWorkspaceConfigFreshnessOperation,
+  buildEffectiveRunSessionConfigMetadata,
+  buildEffectiveRunWorkspaceConfigMetadata,
+  resolveExecutionWorkspaceConfigFreshness,
+  isTaskSessionCredentialCompatible,
+  shouldResetTaskSessionForModelChange,
+  stripConfiguredModelFromSessionParams,
+  stripPaperclipSessionMetadataFromSessionParams,
+  resolveTaskSessionConfigFreshness,
+} from "./heartbeat/workspaces.js";
+import { boundHeartbeatRunEventPayloadForStorage } from "./heartbeat/run-log.js";
+export {
+  boundHeartbeatRunEventPayloadForStorage,
+  compactRunLogChunk,
+} from "./heartbeat/run-log.js";
+export { buildPaperclipTaskMarkdown } from "./heartbeat/task-markdown.js";
+
+import { decisionModelService } from "./decision-models.js";
+import { TASK_QUESTION_GUIDANCE } from "./issue-question-context.js";
+import { createAgentIdentityRedactor } from "./agent-identity-redaction.js";
+
+
+import {
+  startupCancellationFence,
+} from "./native-runtime/native-cancellation-request.js";
+import {
+  prepareChatCompletionTurn,
+  chatCompletionAlreadyReported,
+  ChatCompletionSupersededError,
+} from "./chat-completion-delivery.js";
+import {
+  createClaimedRunPrefetchCache,
+  executePostCheckoutPreparationWave,
+  loadInitialRunAttempt,
+  loadPostCheckoutWorkspaceReads,
+  needsChatCompletionPreparation,
+  readIssueConversationIdentity,
+  readWakeupActionIsFailedRunRetry,
+  runTaskWorkspaceSelectionAtAdmission,
+  selectReusablePostCheckoutPrefetch,
+  settleWorkspaceAndContextWave,
+  startReadOnlyPostCheckoutPrefetch,
+} from "./heartbeat/claimed-run-prefetch.js";
+
+import {
+  NativeWorkspaceFinalizationBusyError,
+  NativeWorkspaceFinalizationOwnershipLostError,
+} from "./native-runtime/native-workspace-finalization-ownership.js";
+
+import { reserveRunBudget } from "./budget-reservations.js";
+import { accountRunCost, createCostAccountingReconciler } from "./run-cost-accounting.js";
+
+import { toolActionDeliveryService } from "./tool-action-delivery.js";
+import { githubBotConnectionIdsForRun } from "./chat-github-tools.js";
+
+import {
+  isConversation,
+  prepareConversationTurn,
+  settleConversationTurn,
+} from "./agent-conversations.js";
+import { withAdapterExecutionPhase } from "@paperclipai/adapter-utils/execution-phase";
+import {
+  recordNativeLocalProcessStopInTransaction,
+  settleNativeRunProcess,
+} from "./native-local-process-stop.js";
+
+import {
+  LegacyControllerLeaseLostError,
+  legacyControllerBootId,
+  watchLegacyControllerLease,
+} from "./legacy-controller-lease.js";
+import { retryChatControlAdmission } from "./chat-control-admission-retry.js";
+import { awaitFailedChatRetrySourceStop } from "./chat-channels/failed-chat-retry-source-stop-wait.js";
+
+
+import {
+  prepareManagedAiRuntime,
+  assertManagedAiProjectAuth,
+} from "./ai-connection-runtime.js";
+import { shouldPreserveLivePluginAiLease } from "./plugin-ai-lease-handover.js";
+import { aiConnectionBindingSchema, aiRuntimeConnectionBindingSchema, type AiConnectionRouterSelection } from "@paperclipai/shared";
+import { aiConnectionRouterService, AiConnectionPoolExhausted, applyAiConnectionRouterTaskSettings } from "./ai-connection-router.js";
+import {
+  getExecutionBlocker,
+} from "./execution-blocker.js";
+import {
+  claimedAdapterType,
+} from "./conversation-continuation.js";
+
+import {
+  settleInterruptedNativeBootstrap,
+  settleCancelledLegacyPreparation,
+} from "./legacy-execution-recovery.js";
+import { resumePauseInterruptedWork } from "./issue-tree-resume.js";
+import {
+  adapterExecutionControls,
+  createAdapterExecutionControl,
+  registerPreparationAbortController,
+} from "./adapter-execution-control.js";
+import { buildHeartbeatRunStatusLiveEventPayload } from "./heartbeat-run-status-payload.js";
+export { buildHeartbeatRunStatusLiveEventPayload } from "./heartbeat-run-status-payload.js";
+import { StaleExecutionContinuationError } from "./execution-continuation.js";
+import { deferUndeliveredCommentsOfStaleRun } from "./heartbeat/stale-comment-continuation.js";
+import { renderPaperclipWakePrompt } from "@paperclipai/adapter-utils/server-utils";
+
+import {
+  initializeRunIdentity,
+} from "./run-identity.js";
+import {
+  authorizeFailedChatRunRetryWake,
+} from "./durable-chat-wakeup.js";
+import { prepareHeartbeatGitHubLaunchers } from "./heartbeat-github-launchers.js";
+import {
+  cleanupGitHubOperationLaunchers,
+  prepareGitHubExecutionEnvironment,
+  startAdapterExecutionTargetPaperclipBridge,
+} from "@paperclipai/adapter-utils/execution-target";
+import { agentInstructionWorkingCopyService } from "./agent-instruction-working-copies.js";
+
 import fs from "node:fs/promises";
 import path from "node:path";
-import { and, asc, desc, eq, gt, inArray, sql } from "drizzle-orm";
+import { execFile as execFileCallback } from "node:child_process";
+import { promisify } from "node:util";
+import {
+  and,
+  eq,
+  exists,
+  inArray,
+  isNull,
+  notInArray,
+  or,
+  sql,
+} from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
+  CHAT_PROVIDERS,
+  ISSUE_DISPOSITION_REPAIR_RETRY_REASON,
+  isEnvironmentDriverSupportedForAdapter,
+} from "@paperclipai/shared";
+import {
+  accountingDb,
   agents,
-  agentRuntimeState,
-  agentTaskSessions,
   agentWakeupRequests,
-  heartbeatRunEvents,
+  chatActions,
   heartbeatRuns,
+  environmentLeases,
+  issueComments,
   issues,
+  nativeRunFinalizations,
   projects,
   projectWorkspaces,
 } from "@paperclipai/db";
-import { conflict, notFound } from "../errors.js";
+import { conflict, HttpError, notFound } from "../errors.js";
+
 import { logger } from "../middleware/logger.js";
 import { publishLiveEvent } from "./live-events.js";
-import { getRunLogStore, type RunLogHandle } from "./run-log-store.js";
-import { getServerAdapter, runningProcesses } from "../adapters/index.js";
-import type { AdapterExecutionResult, AdapterInvocationMeta, AdapterSessionCodec } from "../adapters/index.js";
-import { createLocalAgentJwt } from "../agent-auth-jwt.js";
-import { parseObject, asBoolean, asNumber, appendWithCap, MAX_EXCERPT_BYTES } from "../adapters/utils.js";
-import { costService } from "./costs.js";
-import { secretService } from "./secrets.js";
-import { resolveDefaultAgentWorkspaceDir } from "../home-paths.js";
-import { summarizeHeartbeatRunResultJson } from "./heartbeat-run-summary.js";
+
 import {
-  buildWorkspaceReadyComment,
-  ensureRuntimeServicesForRun,
-  persistAdapterManagedRuntimeServices,
-  realizeExecutionWorkspace,
+  queuedCommentIdsFromRunContext,
+} from "./issue-queued-comment-queue.js";
+
+import {
+  clearPrefetchedLiveAppsForRun,
+  clearPrefetchedPluginTaskDescriptionForRun,
+  dispatchNativeSessionResumptions,
+  prefetchLiveAppsForRun,
+  prefetchPluginTaskDescriptionForRun,
+  prepareIdleWarmNativeSessionsForSleep,
+  NativeCancellationPendingRecoveryError,
+  NativeControllerDetachedForRestartError,
+  prepareNativeWorkspaceSync,
+  type NativeRestartRecoveryClaim,
+  resolveHeartbeatNativeRuntimeMode,
+} from "./native-runtime/index.js";
+import { usesLiveApps } from "./native-runtime/app-tool-contract.js";
+import type { PluginTaskDescription } from "./environment-task-runtime.js";
+
+import { nativeChatWorkspaceCwd } from "./native-runtime/native-chat-workspace.js";
+import {
+  configuredEnvironmentProjection,
+  configuredSecretEnvironment,
+  type NativeExecutionInput,
+  type NativeSessionBackend,
+} from "../vendor/paperclip-runner/index.js";
+
+import { getRunLogStore, isRunLogStoreType } from "./run-log-store.js";
+import {
+  providerTraceStore,
+} from "./provider-trace-store.js";
+import { getServerAdapter, runningProcesses } from "../adapters/index.js";
+
+import { createRuntimeToolsToken } from "../runtime-tools-token.js";
+import {
+  parseObject,
+} from "../adapters/utils.js";
+
+import {
+  EXTERNAL_CHAT_QUESTION_RESPONSE_KEY,
+} from "./native-runtime/external-chat-question-response.js";
+
+import {
+  NativeRunnerOwnershipUnverifiedError,
+  isNativeRunnerOwnershipHeld,
+  NATIVE_OWNERSHIP_UNVERIFIED_ERROR_CODE,
+} from "./native-runtime/native-runner-ownership.js";
+import { NativeStartupCleanupPendingError, requestNativeStartupCleanup, verifyNativeStartupCleanup, readNativeStartupCleanup } from "./native-runtime/native-startup-cleanup.js";
+import { settleUnstartedNativeSessionResume } from "./native-runtime/native-failed-run-owner-release.js";
+import {
+  emitAgentTaskRun,
+  emitAgentTaskRunById,
+} from "./agent-task-run-telemetry.js";
+import { reportRunFailure } from "./run-failure-report.js";
+import {
+  ReviewedChatBindingDeniedError,
+  type ReviewedChatBindingDenialReason,
+} from "./reviewed-chat-binding-diagnostics.js";
+
+import { collectRunFailureSecretValues, type RunFailureReportOptions } from "./run-failure-diagnostics.js";
+import { companySkillService } from "./company-skills.js";
+import {
+  budgetService,
+} from "./budgets.js";
+import {
+  secretService,
+} from "./secrets.js";
+import {
+  resolveDefaultAgentWorkspaceDir,
+} from "../home-paths.js";
+import {
+  buildHeartbeatRunIssueComment,
+} from "./heartbeat-run-summary.js";
+
+import {
+  logActivity,
+  type LogActivityInput,
+} from "./activity-log.js";
+import {
   releaseRuntimeServicesForRun,
 } from "./workspace-runtime.js";
+
 import { issueService } from "./issues.js";
 import {
+  failRunnerGoalAction,
+} from "./runner-goals.js";
+
+import {
+  parseIssueExecutionState,
+} from "./issue-execution-policy.js";
+import {
+  issueTreeControlService,
+} from "./issue-tree-control.js";
+import {
+  continuationSummaryParksExecutor,
+} from "./issue-continuation-summary.js";
+
+import {
+  executionWorkspaceService,
+} from "./execution-workspaces.js";
+import { readNativeReviewAssignmentContext } from "./native-runtime/native-review-participant.js";
+import {
+  workspaceOperationService,
+} from "./workspace-operations.js";
+import {
+  isProcessGroupAlive,
+} from "./local-service-supervisor.js";
+
+import {
+  HEARTBEAT_RUN_SCRATCH_MARKER,
+  buildHeartbeatRunScratchEnv,
+  cleanupHeartbeatRunScratch,
+  prepareHeartbeatRunScratch,
+  sweepOrphanedRunScratch,
+  type HeartbeatRunScratch,
+} from "./run-scratch.js";
+import {
+  applyDefaultIsolatedExecutionWorkspacePolicy,
   buildExecutionWorkspaceAdapterConfig,
+  parseIssueAssigneeAdapterOverrides,
+  gateProjectExecutionWorkspacePolicy,
   parseIssueExecutionWorkspaceSettings,
-  parseProjectExecutionWorkspacePolicy,
   resolveExecutionWorkspaceMode,
+  selectEnvironmentExecutionWorkspaceSettings,
 } from "./execution-workspace-policy.js";
-import { redactCurrentUserText, redactCurrentUserValue } from "../log-redaction.js";
+import {
+  instanceSettingsService,
+  resolveWorktreeRunExecutionActivation,
+} from "./instance-settings.js";
 
-const MAX_LIVE_LOG_CHUNK_BYTES = 8 * 1024;
-const HEARTBEAT_MAX_CONCURRENT_RUNS_DEFAULT = 1;
-const HEARTBEAT_MAX_CONCURRENT_RUNS_MAX = 10;
-const DEFERRED_WAKE_CONTEXT_KEY = "_paperclipWakeContext";
-const startLocksByAgent = new Map<string, Promise<void>>();
-const REPO_ONLY_CWD_SENTINEL = "/__paperclip_repo_only__";
+import {
+  buildConfigurationIncompleteRecoveryNoticeSeed,
+  buildExecutionReviewParticipantRecoveryNoticeSeed,
+  buildImmediateExecutionPathRecoveryNoticeSeed,
+  buildWorkspaceValidationRecoveryNoticeSeed,
+  type StrandedRecoveryNoticeSeed,
+} from "./recovery/stranded-notice.js";
+import { readWorkspaceProviderFailure } from "./workspace-provider-failure.js";
 
-const heartbeatRunListColumns = {
-  id: heartbeatRuns.id,
-  companyId: heartbeatRuns.companyId,
-  agentId: heartbeatRuns.agentId,
-  invocationSource: heartbeatRuns.invocationSource,
-  triggerDetail: heartbeatRuns.triggerDetail,
-  status: heartbeatRuns.status,
-  startedAt: heartbeatRuns.startedAt,
-  finishedAt: heartbeatRuns.finishedAt,
-  error: heartbeatRuns.error,
-  wakeupRequestId: heartbeatRuns.wakeupRequestId,
-  exitCode: heartbeatRuns.exitCode,
-  signal: heartbeatRuns.signal,
-  usageJson: heartbeatRuns.usageJson,
-  resultJson: heartbeatRuns.resultJson,
-  sessionIdBefore: heartbeatRuns.sessionIdBefore,
-  sessionIdAfter: heartbeatRuns.sessionIdAfter,
-  logStore: heartbeatRuns.logStore,
-  logRef: heartbeatRuns.logRef,
-  logBytes: heartbeatRuns.logBytes,
-  logSha256: heartbeatRuns.logSha256,
-  logCompressed: heartbeatRuns.logCompressed,
-  stdoutExcerpt: sql<string | null>`NULL`.as("stdoutExcerpt"),
-  stderrExcerpt: sql<string | null>`NULL`.as("stderrExcerpt"),
-  errorCode: heartbeatRuns.errorCode,
-  externalRunId: heartbeatRuns.externalRunId,
-  contextSnapshot: heartbeatRuns.contextSnapshot,
-  createdAt: heartbeatRuns.createdAt,
-  updatedAt: heartbeatRuns.updatedAt,
-} as const;
+import { recoveryService } from "./recovery/service.js";
+import {
+  createRunDispatch,
+  type PostCommitEffect,
+  MAX_TURN_CONTINUATION_RETRY_REASON,
+  WORKSPACE_BUSY_RETRY_REASON,
+  AI_CONNECTION_POOL_WAIT_RETRY_REASON,
+  INTERACTION_CONTINUATION_INFRA_RETRY_REASON,
+  INTERACTION_CONTINUATION_INFRA_WAKE_REASON,
+  isNonAssigneeWorkspaceBusyRetry,
+  extractWakeCommentIds,
+  deriveCommentId,
+  isResolvedInteractionContinuationWakeContext,
+} from "../modules/run-dispatch/index.js";
+import {
+  createWakeQueue,
+  type IssueSnapshot as WakeQueueIssueSnapshot,
+  type PostCommitEffect as WakeQueuePostCommitEffect,
+  type ReleaseRecoveryBlockedNoticeKind,
+  type RunSnapshot as WakeQueueRunSnapshot,
+} from "../modules/wake-queue/index.js";
 
-function appendExcerpt(prev: string, chunk: string) {
-  return appendWithCap(prev, chunk, MAX_EXCERPT_BYTES);
-}
+import { taskWatchdogService } from "./task-watchdogs.js";
 
-function normalizeMaxConcurrentRuns(value: unknown) {
-  const parsed = Math.floor(asNumber(value, HEARTBEAT_MAX_CONCURRENT_RUNS_DEFAULT));
-  if (!Number.isFinite(parsed)) return HEARTBEAT_MAX_CONCURRENT_RUNS_DEFAULT;
-  return Math.max(HEARTBEAT_MAX_CONCURRENT_RUNS_DEFAULT, Math.min(HEARTBEAT_MAX_CONCURRENT_RUNS_MAX, parsed));
-}
+import {
+  evaluateAgentInvokabilityFromDb,
+  DIRECT_NON_INVOKABLE_STATUSES,
+} from "./agent-invokability.js";
 
-async function withAgentStartLock<T>(agentId: string, fn: () => Promise<T>) {
-  const previous = startLocksByAgent.get(agentId) ?? Promise.resolve();
-  const run = previous.then(fn);
-  const marker = run.then(
-    () => undefined,
-    () => undefined,
-  );
-  startLocksByAgent.set(agentId, marker);
-  try {
-    return await run;
-  } finally {
-    if (startLocksByAgent.get(agentId) === marker) {
-      startLocksByAgent.delete(agentId);
-    }
-  }
-}
 
-interface WakeupOptions {
-  source?: "timer" | "assignment" | "on_demand" | "automation";
-  triggerDetail?: "manual" | "ping" | "callback" | "system";
-  reason?: string | null;
-  payload?: Record<string, unknown> | null;
-  idempotencyKey?: string | null;
-  requestedByActorType?: "user" | "agent" | "system";
-  requestedByActorId?: string | null;
-  contextSnapshot?: Record<string, unknown>;
-}
+import { createRunOutputSecretStore, createRunSecretRedactionRegistry } from "./run-secret-redaction.js";
 
-interface ParsedIssueAssigneeAdapterOverrides {
-  adapterConfig: Record<string, unknown> | null;
-  useProjectWorkspace: boolean | null;
-}
 
-export type ResolvedWorkspaceForRun = {
-  cwd: string;
-  source: "project_primary" | "task_session" | "agent_home";
-  projectId: string | null;
-  workspaceId: string | null;
-  repoUrl: string | null;
-  repoRef: string | null;
-  workspaceHints: Array<{
-    workspaceId: string;
-    cwd: string | null;
-    repoUrl: string | null;
-    repoRef: string | null;
-  }>;
-  warnings: string[];
+import { environmentService } from "./environments.js";
+
+import {
+  environmentRuntimeService,
+  type ProviderResourceDisposition,
+} from "./environment-runtime.js";
+import { environmentRunOrchestrator } from "./environment-run-orchestrator.js";
+
+import {
+  clearHeartbeatRunRuntimeStatus,
+} from "./heartbeat-run-runtime-status.js";
+
+import { resolveAndRetainRunTrustPreset } from "./run-trust-preset.js";
+
+import { effectiveProjectWorkspacePolicy, sourcelessProjectWorkspacePolicy } from "./project-workspace-provider.js";
+import type { PluginWorkerManager } from "./plugin-worker-manager.js";
+
+import { computeTaskDrain, applyTaskDrain, startTaskDrain, stopTaskDrain, readTaskDrain, subscribeTaskDrainChanges,
+  subscribeTaskDrainExpiry } from "./task-admission.js";
+
+const execFile = promisify(execFileCallback);
+const UNSUCCESSFUL_HEARTBEAT_RUN_TERMINAL_STATUSES = [
+  "failed",
+  "cancelled",
+  "timed_out",
+] as const;
+
+export {
+  ACTIVE_RUN_OUTPUT_CONTINUE_REARM_MS,
+  ACTIVE_RUN_OUTPUT_CRITICAL_THRESHOLD_MS,
+  ACTIVE_RUN_OUTPUT_SUSPICION_THRESHOLD_MS,
+} from "./recovery/service.js";
+export { ACTIVE_RUN_OUTPUT_PROGRESS_FLUSH_INTERVAL_MS, ACTIVE_RUN_LOG_RUNTIME_STATUS_REFRESH_INTERVAL_MS } from "./heartbeat/run-output.js";
+
+export {
+  INTERACTION_CONTINUATION_INFRA_RETRY_REASON,
+  INTERACTION_CONTINUATION_INFRA_WAKE_REASON,
 };
+const WORKSPACE_VALIDATION_RECOVERY_CAUSE = "workspace_validation_failed";
+
+const CONFIGURATION_INCOMPLETE_RECOVERY_CAUSE = "configuration_incomplete";
+const EXECUTION_REVIEW_PARTICIPANT_RECOVERY_RETRY_REASON =
+  "execution_review_participant_recovery";
+
+const EXECUTION_REVIEW_PARTICIPANT_RECOVERY_CAUSE =
+  "execution_review_participant_recovery";
+
+export { MAX_TURN_CONTINUATION_RETRY_REASON };
+
+export { WORKSPACE_BUSY_RETRY_REASON };
+
+export { isNonAssigneeWorkspaceBusyRetry };
+
+// Routes and the scheduler construct separate heartbeatService instances, but
+// they must agree on in-process adapter executions when reaping stale runs.
+const activeRunExecutions = new Set<string>();
+// A legacy process adapter's signal exit can race the operator cancellation CAS while
+// its owned process group is still being joined. Keep that exit from becoming
+// a successful result (or a competing failure) before Stop settles. This is an
+// in-process ordering barrier, not durable cancellation or provider authority.
+// Embedded adapters use their own cancellation control and acknowledgement.
+const processRunCancellationSettlements = new Map<
+  string,
+  {
+    settled: Promise<void>;
+    failed: boolean;
+    error?: unknown;
+  }
+>();
+// Keep failed Stop evidence until the exact executor exits, independently of
+// the active owner barrier. A later Stop may retry a still-owned live child.
+const failedProcessRunCancellations = new Map<
+  string,
+  { settled: Promise<void>; failed: boolean; error?: unknown }
+>();
+// Background heartbeat executions are dispatched fire-and-forget (see
+// startNextQueuedRunForAgent), so the promise that resolves once a run's DB
+// writes are fully flushed is otherwise unobservable. Track those promises here
+// — shared across service instances like activeRunExecutions above — so callers
+// that must guarantee no run write is still in flight (graceful shutdown, and
+// tests tearing down a shared database) can await drainActiveRunExecutions().
+const activeRunExecutionPromises = new Set<Promise<void>>();
+// Routes dispatch a wakeup fire-and-forget (void heartbeat.wakeup(...)). The
+// wakeup promise stays pending through its asynchronous prologue, and it
+// resolves only after it inserts the queued run and registers the run
+// execution in activeRunExecutionPromises. Before that point neither
+// activeRunExecutionPromises nor the run table shows the pending run, so a
+// caller cannot observe the wake. Track each wakeup promise here — shared
+// across service instances like the two sets above — so drainActiveRunExecutions
+// can await a wake that is still before run registration. A caller that tears
+// down a shared database (a test afterEach) then cannot race a late wake.
+const activeWakeupPromises = new Set<Promise<unknown>>();
+// A native resume dispatch whose timer has fired reads and claims run state
+// before it registers an execution. Track that work too, so a drain cannot
+// return while it is still writing.
+const activeNativeResumeDispatches = new Set<Promise<void>>();
+// When each armed resume timer is due, so a drain can tell a dispatch that is
+// already due (pending work) from one scheduled for later.
+const nativeSessionResumeDispatchDueAt = new WeakMap<object, number>();
+const nativeSessionResumeDispatchTimers = new Map<
+  string,
+  ReturnType<typeof setTimeout>
+>();
+// Routes and the scheduler can drain/resume through different service facades.
+// Rearm through the original owner so its database and dispatch mode survive.
+const nativeRecoveryDeadlines = new Map<string, { rearm: () => void }>();
+// Shared with HTTP admission so an idle hold fences work before inspection.
+export { computeTaskDrain, applyTaskDrain, startTaskDrain, stopTaskDrain } from "./task-admission.js";
+
+/**
+ * Report the task-drain state for this process only. `activeRuns` and
+ * `pendingWakes` count in-process work. A process restart clears both
+ * counters, even when the database still holds `running` rows for runs
+ * this process did not finish.
+ */
+export function getTaskDrainStatus(): {
+  draining: boolean;
+  startedAt: Date | null;
+  expiresAt: Date | null;
+  activeRuns: number;
+  pendingWakes: number;
+  quiescent: boolean;
+  ownerId?: string;
+} {
+  const state = readTaskDrain(new Date());
+  const activeRuns = activeRunExecutionPromises.size;
+  const pendingWakes = activeWakeupPromises.size;
+  return {
+    ...(state?.ownerId ? { ownerId: state.ownerId } : {}),
+    draining: state !== null,
+    startedAt: state?.startedAt ?? null,
+    expiresAt: state?.expiresAt ?? null,
+    activeRuns,
+    pendingWakes,
+    quiescent: activeRuns === 0 && pendingWakes === 0,
+  };
+}
+
+export { type NativeSandboxLifecycle } from "./heartbeat/runtime-selection.js";
+
+export { resolveReusableSandboxLifecycle } from "./heartbeat/runtime-selection.js";
+
+export { resolveNativeSandboxLifecycle } from "./heartbeat/runtime-selection.js";
 
 function readNonEmptyString(value: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value : null;
 }
 
-export function resolveRuntimeSessionParamsForWorkspace(input: {
+export function formatRuntimeWorkspaceWarningLog(warning: string) {
+  return {
+    stream: "stdout" as const,
+    chunk: `[paperclip] ${warning}\n`,
+  };
+}
+
+/**
+ * A run is a "zombie" if it's marked as running in the DB but has no live
+ * execution tracked in memory. This happens when the server restarts and the
+ * execution is lost, or when the DB row outlives the in-memory run state.
+ *
+ * Queued runs are never zombies — they don't have processes yet.
+ */
+export function isZombieRun(
+  run: { status: string; id: string },
+  tracked: { has(id: string): boolean },
+): boolean {
+  return run.status === "running" && !tracked.has(run.id);
+}
+
+/**
+ * Filter a coalesce target — if it's a zombie run, return null so the
+ * wakeup falls through to create a new queued run instead of coalescing
+ * into the dead process (which would refresh updatedAt and make it immortal).
+ *
+ * Queued runs pass through unchanged (they have no process yet).
+ * Null targets pass through unchanged.
+ */
+export function filterZombieCoalesceTarget<
+  T extends { status: string; id: string },
+>(target: T | null, tracked: { has(id: string): boolean }): T | null {
+  return target && isZombieRun(target, tracked) ? null : target;
+}
+
+export function shouldAutoCheckoutIssueForWake(input: {
+  contextSnapshot: Record<string, unknown> | null | undefined;
+  issueStatus: string | null;
+  issueAssigneeAgentId: string | null;
+  issueExecutionState?: unknown;
+  isDependencyReady: boolean;
   agentId: string;
-  previousSessionParams: Record<string, unknown> | null;
-  resolvedWorkspace: ResolvedWorkspaceForRun;
 }) {
-  const { agentId, previousSessionParams, resolvedWorkspace } = input;
-  const previousSessionId = readNonEmptyString(previousSessionParams?.sessionId);
-  const previousCwd = readNonEmptyString(previousSessionParams?.cwd);
-  if (!previousSessionId || !previousCwd) {
-    return {
-      sessionParams: previousSessionParams,
-      warning: null as string | null,
-    };
-  }
-  if (resolvedWorkspace.source !== "project_primary") {
-    return {
-      sessionParams: previousSessionParams,
-      warning: null as string | null,
-    };
-  }
-  const projectCwd = readNonEmptyString(resolvedWorkspace.cwd);
-  if (!projectCwd) {
-    return {
-      sessionParams: previousSessionParams,
-      warning: null as string | null,
-    };
-  }
-  const fallbackAgentHomeCwd = resolveDefaultAgentWorkspaceDir(agentId);
-  if (path.resolve(previousCwd) !== path.resolve(fallbackAgentHomeCwd)) {
-    return {
-      sessionParams: previousSessionParams,
-      warning: null as string | null,
-    };
-  }
-  if (path.resolve(projectCwd) === path.resolve(previousCwd)) {
-    return {
-      sessionParams: previousSessionParams,
-      warning: null as string | null,
-    };
-  }
-  const previousWorkspaceId = readNonEmptyString(previousSessionParams?.workspaceId);
+  if (input.issueAssigneeAgentId !== input.agentId) return false;
+  if (!input.isDependencyReady) return false;
+  const executionState = parseIssueExecutionState(input.issueExecutionState);
+  if (executionState?.status === "pending") return false;
+
+  const issueStatus = readNonEmptyString(input.issueStatus);
   if (
-    previousWorkspaceId &&
-    resolvedWorkspace.workspaceId &&
-    previousWorkspaceId !== resolvedWorkspace.workspaceId
+    issueStatus !== "todo" &&
+    issueStatus !== "backlog" &&
+    issueStatus !== "blocked" &&
+    issueStatus !== "in_progress"
   ) {
-    return {
-      sessionParams: previousSessionParams,
-      warning: null as string | null,
-    };
+    return false;
   }
 
-  const migratedSessionParams: Record<string, unknown> = {
-    ...(previousSessionParams ?? {}),
-    cwd: projectCwd,
-  };
-  if (resolvedWorkspace.workspaceId) migratedSessionParams.workspaceId = resolvedWorkspace.workspaceId;
-  if (resolvedWorkspace.repoUrl) migratedSessionParams.repoUrl = resolvedWorkspace.repoUrl;
-  if (resolvedWorkspace.repoRef) migratedSessionParams.repoRef = resolvedWorkspace.repoRef;
+  // A compaction run does no task work, so it never claims a parked task.
+  if (isContextCompactionRun(input.contextSnapshot)) return false;
+  const wakeReason = readNonEmptyString(input.contextSnapshot?.wakeReason);
+  if (!wakeReason) return false;
+  if (wakeReason === "issue_comment_mentioned") return false;
+  if (wakeReason === "source_scoped_recovery_action") return false;
+  if (wakeReason.startsWith("execution_")) return false;
 
-  return {
-    sessionParams: migratedSessionParams,
-    warning:
-      `Project workspace "${projectCwd}" is now available. ` +
-      `Attempting to resume session "${previousSessionId}" that was previously saved in fallback workspace "${previousCwd}".`,
-  };
+  return true;
 }
 
-function parseIssueAssigneeAdapterOverrides(
-  raw: unknown,
-): ParsedIssueAssigneeAdapterOverrides | null {
-  const parsed = parseObject(raw);
-  const parsedAdapterConfig = parseObject(parsed.adapterConfig);
-  const adapterConfig =
-    Object.keys(parsedAdapterConfig).length > 0 ? parsedAdapterConfig : null;
-  const useProjectWorkspace =
-    typeof parsed.useProjectWorkspace === "boolean"
-      ? parsed.useProjectWorkspace
-      : null;
-  if (!adapterConfig && useProjectWorkspace === null) return null;
-  return {
-    adapterConfig,
-    useProjectWorkspace,
-  };
+export function resolvedInteractionCheckoutExpectedStatuses() {
+  // A resolved interaction authorizes a new provider turn. Review describes
+  // the idle handoff state; once this turn acquires execution it must become
+  // in_progress in the same guarded checkout update.
+  return ["in_progress", "in_review"] as const;
 }
 
-function deriveTaskKey(
-  contextSnapshot: Record<string, unknown> | null | undefined,
-  payload: Record<string, unknown> | null | undefined,
-) {
+function isCheckoutConflictError(error: unknown): boolean {
   return (
-    readNonEmptyString(contextSnapshot?.taskKey) ??
-    readNonEmptyString(contextSnapshot?.taskId) ??
-    readNonEmptyString(contextSnapshot?.issueId) ??
-    readNonEmptyString(payload?.taskKey) ??
-    readNonEmptyString(payload?.taskId) ??
-    readNonEmptyString(payload?.issueId) ??
-    null
+    error instanceof HttpError &&
+    error.status === 409 &&
+    error.message === "Issue checkout conflict"
   );
 }
 
-export function shouldResetTaskSessionForWake(
-  contextSnapshot: Record<string, unknown> | null | undefined,
-) {
-  const wakeReason = readNonEmptyString(contextSnapshot?.wakeReason);
-  if (wakeReason === "issue_assigned") return true;
-
-  const wakeSource = readNonEmptyString(contextSnapshot?.wakeSource);
-  if (wakeSource === "timer") return true;
-
-  const wakeTriggerDetail = readNonEmptyString(contextSnapshot?.wakeTriggerDetail);
-  return wakeSource === "on_demand" && wakeTriggerDetail === "manual";
-}
-
-function describeSessionResetReason(
-  contextSnapshot: Record<string, unknown> | null | undefined,
-) {
-  const wakeReason = readNonEmptyString(contextSnapshot?.wakeReason);
-  if (wakeReason === "issue_assigned") return "wake reason is issue_assigned";
-
-  const wakeSource = readNonEmptyString(contextSnapshot?.wakeSource);
-  if (wakeSource === "timer") return "wake source is timer";
-
-  const wakeTriggerDetail = readNonEmptyString(contextSnapshot?.wakeTriggerDetail);
-  if (wakeSource === "on_demand" && wakeTriggerDetail === "manual") {
-    return "this is a manual invoke";
-  }
-  return null;
-}
-
-function deriveCommentId(
-  contextSnapshot: Record<string, unknown> | null | undefined,
-  payload: Record<string, unknown> | null | undefined,
-) {
-  return (
-    readNonEmptyString(contextSnapshot?.wakeCommentId) ??
-    readNonEmptyString(contextSnapshot?.commentId) ??
-    readNonEmptyString(payload?.commentId) ??
-    null
-  );
-}
-
-function enrichWakeContextSnapshot(input: {
-  contextSnapshot: Record<string, unknown>;
-  reason: string | null;
-  source: WakeupOptions["source"];
-  triggerDetail: WakeupOptions["triggerDetail"] | null;
-  payload: Record<string, unknown> | null;
-}) {
-  const { contextSnapshot, reason, source, triggerDetail, payload } = input;
-  const issueIdFromPayload = readNonEmptyString(payload?.["issueId"]);
-  const commentIdFromPayload = readNonEmptyString(payload?.["commentId"]);
-  const taskKey = deriveTaskKey(contextSnapshot, payload);
-  const wakeCommentId = deriveCommentId(contextSnapshot, payload);
-
-  if (!readNonEmptyString(contextSnapshot["wakeReason"]) && reason) {
-    contextSnapshot.wakeReason = reason;
-  }
-  if (!readNonEmptyString(contextSnapshot["issueId"]) && issueIdFromPayload) {
-    contextSnapshot.issueId = issueIdFromPayload;
-  }
-  if (!readNonEmptyString(contextSnapshot["taskId"]) && issueIdFromPayload) {
-    contextSnapshot.taskId = issueIdFromPayload;
-  }
-  if (!readNonEmptyString(contextSnapshot["taskKey"]) && taskKey) {
-    contextSnapshot.taskKey = taskKey;
-  }
-  if (!readNonEmptyString(contextSnapshot["commentId"]) && commentIdFromPayload) {
-    contextSnapshot.commentId = commentIdFromPayload;
-  }
-  if (!readNonEmptyString(contextSnapshot["wakeCommentId"]) && wakeCommentId) {
-    contextSnapshot.wakeCommentId = wakeCommentId;
-  }
-  if (!readNonEmptyString(contextSnapshot["wakeSource"]) && source) {
-    contextSnapshot.wakeSource = source;
-  }
-  if (!readNonEmptyString(contextSnapshot["wakeTriggerDetail"]) && triggerDetail) {
-    contextSnapshot.wakeTriggerDetail = triggerDetail;
-  }
-
-  return {
-    contextSnapshot,
-    issueIdFromPayload,
-    commentIdFromPayload,
-    taskKey,
-    wakeCommentId,
-  };
-}
-
-function mergeCoalescedContextSnapshot(
-  existingRaw: unknown,
-  incoming: Record<string, unknown>,
-) {
-  const existing = parseObject(existingRaw);
-  const merged: Record<string, unknown> = {
-    ...existing,
-    ...incoming,
-  };
-  const commentId = deriveCommentId(incoming, null);
-  if (commentId) {
-    merged.commentId = commentId;
-    merged.wakeCommentId = commentId;
-  }
-  return merged;
-}
+export { extractWakeCommentIds };
 
 function runTaskKey(run: typeof heartbeatRuns.$inferSelect) {
-  return deriveTaskKey(run.contextSnapshot as Record<string, unknown> | null, null);
+  return deriveTaskKey(
+    run.contextSnapshot as Record<string, unknown> | null,
+    null,
+  );
 }
 
 function isSameTaskScope(left: string | null, right: string | null) {
   return (left ?? null) === (right ?? null);
 }
 
-function truncateDisplayId(value: string | null | undefined, max = 128) {
-  if (!value) return null;
-  return value.length > max ? value.slice(0, max) : value;
+export type HeartbeatEnvironmentRuntime = ReturnType<
+  typeof environmentRuntimeService
+>;
+
+export interface HeartbeatServiceOptions {
+  /** This server's run-start hand-over; defaults to the process's registered one. */
+  runStartHandover?: Pick<RunStartHandover, "isYielding" | "refreshIfStale">;
+  /** Test seam before the atomic native runtime handoff. */
+  beforeNativeRuntimeSelection?: (runId: string) => Promise<void>;
+  /** Test seam immediately before the durable chat-control admission check. */
+  beforeChatControlRecoveryCheck?: (input: {
+    runId: string;
+    issueId: string;
+    stage: "claim" | "dispatch";
+  }) => Promise<void>;
+  pluginWorkerManager?: PluginWorkerManager;
+  environmentRuntime?: HeartbeatEnvironmentRuntime;
+  agentPrewarmCoordinator?: AgentPrewarmCoordinator;
+  runtimeEnv?: Record<string, string | undefined>;
+  /**
+   * Provider-boundary seam for persisted native-run recovery tests. Keeping
+   * the seam here exercises the production reaper, claim, execution, package
+   * session loop, persistence port, and finalizer without spawning a provider.
+   */
+  nativeSessionBackendFactory?: (
+    execution: NativeExecutionInput,
+    context?: { recoveryPurpose: "execution" | "stop_cleanup" },
+  ) => NativeSessionBackend;
+  /** Test seam for observing the native-session shutdown boundary before lease destruction. */
+  closeWarmNativeSessionsForRun?: (input: {
+    runId: string;
+    reason: string;
+  }) => Promise<{ closed: number; busy: number; failed: number }>;
+  /** Test seam for changing a continuation issue at the final pre-dispatch boundary. */
+  beforeResolvedInteractionContinuationDispatchCheck?: (input: {
+    runId: string;
+    issueId: string;
+  }) => Promise<void>;
+  /** Test seam for racing an issue mutation immediately before the final dispatch gate. */
+  afterResolvedInteractionContinuationDispatchCheck?: (input: {
+    runId: string;
+    issueId: string;
+  }) => Promise<void>;
 }
 
-function normalizeAgentNameKey(value: string | null | undefined) {
-  if (typeof value !== "string") return null;
-  const normalized = value.trim().toLowerCase();
-  return normalized.length > 0 ? normalized : null;
+export { postWorkspaceReadyComment } from "./heartbeat/runtime-services.js";
+
+export { postNativeModelFallbackWarning } from "./heartbeat/runtime-selection.js";
+
+function isTruthyRuntimeEnvValue(value: string | undefined) {
+  return value === "true" || value === "1" || value === "yes" || value === "on";
 }
 
-const defaultSessionCodec: AdapterSessionCodec = {
-  deserialize(raw: unknown) {
-    const asObj = parseObject(raw);
-    if (Object.keys(asObj).length > 0) return asObj;
-    const sessionId = readNonEmptyString((raw as Record<string, unknown> | null)?.sessionId);
-    if (sessionId) return { sessionId };
-    return null;
-  },
-  serialize(params: Record<string, unknown> | null) {
-    if (!params || Object.keys(params).length === 0) return null;
-    return params;
-  },
-  getDisplayId(params: Record<string, unknown> | null) {
-    return readNonEmptyString(params?.sessionId);
-  },
-};
-
-function getAdapterSessionCodec(adapterType: string) {
-  const adapter = getServerAdapter(adapterType);
-  return adapter.sessionCodec ?? defaultSessionCodec;
-}
-
-function normalizeSessionParams(params: Record<string, unknown> | null | undefined) {
-  if (!params) return null;
-  return Object.keys(params).length > 0 ? params : null;
-}
-
-function resolveNextSessionState(input: {
-  codec: AdapterSessionCodec;
-  adapterResult: AdapterExecutionResult;
-  previousParams: Record<string, unknown> | null;
-  previousDisplayId: string | null;
-  previousLegacySessionId: string | null;
-}) {
-  const { codec, adapterResult, previousParams, previousDisplayId, previousLegacySessionId } = input;
-
-  if (adapterResult.clearSession) {
-    return {
-      params: null as Record<string, unknown> | null,
-      displayId: null as string | null,
-      legacySessionId: null as string | null,
-    };
+export function resolveHeartbeatSchedulingSuppression(
+  env: Record<string, string | undefined> = process.env,
+  overrides: { allowWorktreeRunExecution?: boolean } = {},
+): {
+  suppressed: boolean;
+  reason:
+    "worktree_instance" | "database_restore_in_progress" | "task_drain" | null;
+} {
+  if (
+    isTruthyRuntimeEnvValue(env.PAPERCLIP_IN_WORKTREE) &&
+    !overrides.allowWorktreeRunExecution
+  ) {
+    return { suppressed: true, reason: "worktree_instance" };
   }
+  if (
+    isTruthyRuntimeEnvValue(env.PAPERCLIP_DATABASE_RESTORE_IN_PROGRESS) ||
+    isTruthyRuntimeEnvValue(env.PAPERCLIP_RESTORE_IN_PROGRESS)
+  ) {
+    return { suppressed: true, reason: "database_restore_in_progress" };
+  }
+  if (readTaskDrain(new Date()) !== null) {
+    return { suppressed: true, reason: "task_drain" };
+  }
+  return { suppressed: false, reason: null };
+}
 
-  const explicitParams = adapterResult.sessionParams;
-  const hasExplicitParams = adapterResult.sessionParams !== undefined;
-  const hasExplicitSessionId = adapterResult.sessionId !== undefined;
-  const explicitSessionId = readNonEmptyString(adapterResult.sessionId);
-  const hasExplicitDisplay = adapterResult.sessionDisplayId !== undefined;
-  const explicitDisplayId = readNonEmptyString(adapterResult.sessionDisplayId);
-  const shouldUsePrevious = !hasExplicitParams && !hasExplicitSessionId && !hasExplicitDisplay;
-
-  const candidateParams =
-    hasExplicitParams
-      ? explicitParams
-      : hasExplicitSessionId
-        ? (explicitSessionId ? { sessionId: explicitSessionId } : null)
-        : previousParams;
-
-  const serialized = normalizeSessionParams(codec.serialize(normalizeSessionParams(candidateParams) ?? null));
-  const deserialized = normalizeSessionParams(codec.deserialize(serialized));
-
-  const displayId = truncateDisplayId(
-    explicitDisplayId ??
-      (codec.getDisplayId ? codec.getDisplayId(deserialized) : null) ??
-      readNonEmptyString(deserialized?.sessionId) ??
-      (shouldUsePrevious ? previousDisplayId : null) ??
-      explicitSessionId ??
-      (shouldUsePrevious ? previousLegacySessionId : null),
+export function heartbeatService(
+  db: Db,
+  options: HeartbeatServiceOptions = {},
+) {
+  const { finalizeAgentStatus } = createHeartbeatAgentStatus(db);
+  const agentPrewarm =
+    options.agentPrewarmCoordinator ??
+    createAgentPrewarmCoordinator(db, {
+      pluginWorkerManager: options.pluginWorkerManager,
+    });
+  const {
+    getAgent,
+    resolveSessionBeforeForWakeup,
+    getRun,
+    getRunCleanupState,
+    getRunExecutionWait,
+    getRunWorkspaceSettlement,
+    getRunStatus,
+    ensureRuntimeState,
+    getTaskSession,
+    getLatestAgentConfigRevision,
+    evaluateSessionCompaction,
+    upsertTaskSession,
+    resolveNormalizedUsageForSession,
+    clearTaskSessions,
+    resolveExplicitResumeSessionOverride,
+    hasResolvablePriorSessionWorkspaceForWake,
+    getRunReadAccess,
+    getRunLogAccess,
+    getRunWorkspaceAccess,
+    listRuns,
+    getRuntimeStateWithSessions,
+    listTaskSessions,
+    resetRuntimeSession,
+    listEvents,
+    getRetryExhaustedReason,
+    getRunIssueSummary,
+    getRunIssueControl,
+    getActiveRunIssueControlForAgent,
+    getActiveRunForAgent,
+    getQueuedAssignmentRunForIssue,
+    getActiveRunIssueSummaryForAgent,
+  } = createHeartbeatRunState(db);
+  const {
+    toAgentOrgRow,
+    listCompanyAgentOrgRows,
+    groupAgentOrgRowsByCompany,
+    getIssueExecutionContext,
+    mergeCheckedOutIssueIntoExecutionContext,
+    getPinnedSkillTestContext,
+    getRoutineEnvForExecutionIssue,
+    resolveResponsibleUserIdForRunSeed,
+    resolveResponsibleUserIdForRun,
+    resolveResponsibleUserIdForRunContext,
+  } = createHeartbeatRunPreparation(db);
+  let shutdownInProgress = false;
+  const instanceSettings = instanceSettingsService(db);
+  const getCurrentUserRedactionOptions = async () => ({
+    enabled: (await instanceSettings.getGeneral()).censorUsernameInLogs,
+  });
+  const runtimeEnv = options.runtimeEnv ?? process.env;
+  const inWorktreeRuntime = isTruthyRuntimeEnvValue(
+    runtimeEnv.PAPERCLIP_IN_WORKTREE,
   );
-
-  const legacySessionId =
-    explicitSessionId ??
-    readNonEmptyString(deserialized?.sessionId) ??
-    displayId ??
-    (shouldUsePrevious ? previousLegacySessionId : null);
-
-  return {
-    params: serialized,
-    displayId,
-    legacySessionId,
+  // Preview worktree instances suppress the run engine by default. Users can lift
+  // that per-worktree via the `enableWorktreeRunExecution` experimental setting
+  // (worktree instances have their own isolated DB, so it can't affect the parent).
+  // Only worktree runtimes ever read the setting; a short TTL keeps the hot-path
+  // suppression checks off the DB, and a read failure falls back to prior/default
+  // (fail closed to suppression).
+  let cachedWorktreeRunExecutionOverride: {
+    allowed: boolean;
+    cutoff: Date | null;
+    at: number;
+  } = {
+    allowed: false,
+    cutoff: null,
+    at: 0,
   };
-}
-
-export function heartbeatService(db: Db) {
-  const runLogStore = getRunLogStore();
-  const secretsSvc = secretService(db);
-  const issuesSvc = issueService(db);
-
-  async function getAgent(agentId: string) {
-    return db
-      .select()
-      .from(agents)
-      .where(eq(agents.id, agentId))
-      .then((rows) => rows[0] ?? null);
-  }
-
-  async function getRun(runId: string) {
-    return db
-      .select()
-      .from(heartbeatRuns)
-      .where(eq(heartbeatRuns.id, runId))
-      .then((rows) => rows[0] ?? null);
-  }
-
-  async function getRuntimeState(agentId: string) {
-    return db
-      .select()
-      .from(agentRuntimeState)
-      .where(eq(agentRuntimeState.agentId, agentId))
-      .then((rows) => rows[0] ?? null);
-  }
-
-  async function getTaskSession(
-    companyId: string,
-    agentId: string,
-    adapterType: string,
-    taskKey: string,
-  ) {
-    return db
-      .select()
-      .from(agentTaskSessions)
-      .where(
-        and(
-          eq(agentTaskSessions.companyId, companyId),
-          eq(agentTaskSessions.agentId, agentId),
-          eq(agentTaskSessions.adapterType, adapterType),
-          eq(agentTaskSessions.taskKey, taskKey),
+  const WORKTREE_RUN_EXECUTION_OVERRIDE_TTL_MS = 3_000;
+  const resolveWorktreeRunExecutionOverride = async (fresh = false) => {
+    if (!inWorktreeRuntime) return { allowed: false, cutoff: null };
+    const now = Date.now();
+    if (
+      !fresh && now - cachedWorktreeRunExecutionOverride.at <
+      WORKTREE_RUN_EXECUTION_OVERRIDE_TTL_MS
+    ) {
+      return cachedWorktreeRunExecutionOverride;
+    }
+    try {
+      const activation = resolveWorktreeRunExecutionActivation(
+        await instanceSettings.getExperimental(),
+        runtimeEnv.PAPERCLIP_INSTANCE_ID?.trim() || null,
+      );
+      const cutoff = activation.armed ? new Date(activation.cutoff) : null;
+      cachedWorktreeRunExecutionOverride = {
+        allowed: Boolean(
+          activation.armed && cutoff && !Number.isNaN(cutoff.getTime()),
         ),
-      )
-      .then((rows) => rows[0] ?? null);
-  }
-
-  async function resolveSessionBeforeForWakeup(
-    agent: typeof agents.$inferSelect,
-    taskKey: string | null,
-  ) {
-    if (taskKey) {
-      const codec = getAdapterSessionCodec(agent.adapterType);
-      const existingTaskSession = await getTaskSession(
-        agent.companyId,
-        agent.id,
-        agent.adapterType,
-        taskKey,
-      );
-      const parsedParams = normalizeSessionParams(
-        codec.deserialize(existingTaskSession?.sessionParamsJson ?? null),
-      );
-      return truncateDisplayId(
-        existingTaskSession?.sessionDisplayId ??
-          (codec.getDisplayId ? codec.getDisplayId(parsedParams) : null) ??
-          readNonEmptyString(parsedParams?.sessionId),
-      );
-    }
-
-    const runtimeForRun = await getRuntimeState(agent.id);
-    return runtimeForRun?.sessionId ?? null;
-  }
-
-  async function resolveWorkspaceForRun(
-    agent: typeof agents.$inferSelect,
-    context: Record<string, unknown>,
-    previousSessionParams: Record<string, unknown> | null,
-    opts?: { useProjectWorkspace?: boolean | null },
-  ): Promise<ResolvedWorkspaceForRun> {
-    const issueId = readNonEmptyString(context.issueId);
-    const contextProjectId = readNonEmptyString(context.projectId);
-    const issueProjectId = issueId
-      ? await db
-          .select({ projectId: issues.projectId })
-          .from(issues)
-          .where(and(eq(issues.id, issueId), eq(issues.companyId, agent.companyId)))
-          .then((rows) => rows[0]?.projectId ?? null)
-      : null;
-    const resolvedProjectId = issueProjectId ?? contextProjectId;
-    const useProjectWorkspace = opts?.useProjectWorkspace !== false;
-    const workspaceProjectId = useProjectWorkspace ? resolvedProjectId : null;
-
-    const projectWorkspaceRows = workspaceProjectId
-      ? await db
-          .select()
-          .from(projectWorkspaces)
-          .where(
-            and(
-              eq(projectWorkspaces.companyId, agent.companyId),
-              eq(projectWorkspaces.projectId, workspaceProjectId),
-            ),
-          )
-          .orderBy(asc(projectWorkspaces.createdAt), asc(projectWorkspaces.id))
-      : [];
-
-    const workspaceHints = projectWorkspaceRows.map((workspace) => ({
-      workspaceId: workspace.id,
-      cwd: readNonEmptyString(workspace.cwd),
-      repoUrl: readNonEmptyString(workspace.repoUrl),
-      repoRef: readNonEmptyString(workspace.repoRef),
-    }));
-
-    if (projectWorkspaceRows.length > 0) {
-      const missingProjectCwds: string[] = [];
-      let hasConfiguredProjectCwd = false;
-      for (const workspace of projectWorkspaceRows) {
-        const projectCwd = readNonEmptyString(workspace.cwd);
-        if (!projectCwd || projectCwd === REPO_ONLY_CWD_SENTINEL) {
-          continue;
-        }
-        hasConfiguredProjectCwd = true;
-        const projectCwdExists = await fs
-          .stat(projectCwd)
-          .then((stats) => stats.isDirectory())
-          .catch(() => false);
-        if (projectCwdExists) {
-          return {
-            cwd: projectCwd,
-            source: "project_primary" as const,
-            projectId: resolvedProjectId,
-            workspaceId: workspace.id,
-            repoUrl: workspace.repoUrl,
-            repoRef: workspace.repoRef,
-            workspaceHints,
-            warnings: [],
-          };
-        }
-        missingProjectCwds.push(projectCwd);
-      }
-
-      const fallbackCwd = resolveDefaultAgentWorkspaceDir(agent.id);
-      await fs.mkdir(fallbackCwd, { recursive: true });
-      const warnings: string[] = [];
-      if (missingProjectCwds.length > 0) {
-        const firstMissing = missingProjectCwds[0];
-        const extraMissingCount = Math.max(0, missingProjectCwds.length - 1);
-        warnings.push(
-          extraMissingCount > 0
-            ? `Project workspace path "${firstMissing}" and ${extraMissingCount} other configured path(s) are not available yet. Using fallback workspace "${fallbackCwd}" for this run.`
-            : `Project workspace path "${firstMissing}" is not available yet. Using fallback workspace "${fallbackCwd}" for this run.`,
-        );
-      } else if (!hasConfiguredProjectCwd) {
-        warnings.push(
-          `Project workspace has no local cwd configured. Using fallback workspace "${fallbackCwd}" for this run.`,
-        );
-      }
-      return {
-        cwd: fallbackCwd,
-        source: "project_primary" as const,
-        projectId: resolvedProjectId,
-        workspaceId: projectWorkspaceRows[0]?.id ?? null,
-        repoUrl: projectWorkspaceRows[0]?.repoUrl ?? null,
-        repoRef: projectWorkspaceRows[0]?.repoRef ?? null,
-        workspaceHints,
-        warnings,
+        cutoff: cutoff && !Number.isNaN(cutoff.getTime()) ? cutoff : null,
+        at: now,
       };
+    } catch (error) {
+      if (fresh) throw error;
+      // Keep the prior (default-false) value so a settings read failure fails
+      // closed to the safe suppressed state.
     }
+    return cachedWorktreeRunExecutionOverride;
+  };
+  const getSchedulingSuppression = async (fresh = false) => {
+    const override = await resolveWorktreeRunExecutionOverride(fresh);
+    return resolveHeartbeatSchedulingSuppression(runtimeEnv, {
+      allowWorktreeRunExecution: override.allowed,
+    });
+  };
+  const getWorktreeExecutionCutoff = async () => {
+    const override = await resolveWorktreeRunExecutionOverride();
+    return override.allowed ? override.cutoff : null;
+  };
 
-    const sessionCwd = readNonEmptyString(previousSessionParams?.cwd);
-    if (sessionCwd) {
-      const sessionCwdExists = await fs
-        .stat(sessionCwd)
-        .then((stats) => stats.isDirectory())
-        .catch(() => false);
-      if (sessionCwdExists) {
-        return {
-          cwd: sessionCwd,
-          source: "task_session" as const,
-          projectId: resolvedProjectId,
-          workspaceId: readNonEmptyString(previousSessionParams?.workspaceId),
-          repoUrl: readNonEmptyString(previousSessionParams?.repoUrl),
-          repoRef: readNonEmptyString(previousSessionParams?.repoRef),
-          workspaceHints,
-          warnings: [],
-        };
-      }
-    }
-
-    const cwd = resolveDefaultAgentWorkspaceDir(agent.id);
-    await fs.mkdir(cwd, { recursive: true });
-    const warnings: string[] = [];
-    if (sessionCwd) {
-      warnings.push(
-        `Saved session workspace "${sessionCwd}" is not available. Using fallback workspace "${cwd}" for this run.`,
-      );
-    } else if (resolvedProjectId) {
-      warnings.push(
-        `No project workspace directory is currently available for this issue. Using fallback workspace "${cwd}" for this run.`,
-      );
-    } else {
-      warnings.push(
-        `No project or prior session workspace was available. Using fallback workspace "${cwd}" for this run.`,
-      );
-    }
-    return {
-      cwd,
-      source: "agent_home" as const,
-      projectId: resolvedProjectId,
-      workspaceId: null,
-      repoUrl: null,
-      repoRef: null,
-      workspaceHints,
-      warnings,
-    };
-  }
-
-  async function upsertTaskSession(input: {
-    companyId: string;
-    agentId: string;
-    adapterType: string;
-    taskKey: string;
-    sessionParamsJson: Record<string, unknown> | null;
-    sessionDisplayId: string | null;
-    lastRunId: string | null;
-    lastError: string | null;
-  }) {
-    const existing = await getTaskSession(
-      input.companyId,
-      input.agentId,
-      input.adapterType,
-      input.taskKey,
-    );
-    if (existing) {
-      return db
-        .update(agentTaskSessions)
-        .set({
-          sessionParamsJson: input.sessionParamsJson,
-          sessionDisplayId: input.sessionDisplayId,
-          lastRunId: input.lastRunId,
-          lastError: input.lastError,
-          updatedAt: new Date(),
-        })
-        .where(eq(agentTaskSessions.id, existing.id))
-        .returning()
-        .then((rows) => rows[0] ?? null);
-    }
-
-    return db
-      .insert(agentTaskSessions)
-      .values({
-        companyId: input.companyId,
-        agentId: input.agentId,
-        adapterType: input.adapterType,
-        taskKey: input.taskKey,
-        sessionParamsJson: input.sessionParamsJson,
-        sessionDisplayId: input.sessionDisplayId,
-        lastRunId: input.lastRunId,
-        lastError: input.lastError,
-      })
-      .returning()
-      .then((rows) => rows[0] ?? null);
-  }
-
-  async function clearTaskSessions(
-    companyId: string,
-    agentId: string,
-    opts?: { taskKey?: string | null; adapterType?: string | null },
-  ) {
-    const conditions = [
-      eq(agentTaskSessions.companyId, companyId),
-      eq(agentTaskSessions.agentId, agentId),
-    ];
-    if (opts?.taskKey) {
-      conditions.push(eq(agentTaskSessions.taskKey, opts.taskKey));
-    }
-    if (opts?.adapterType) {
-      conditions.push(eq(agentTaskSessions.adapterType, opts.adapterType));
-    }
-
-    return db
-      .delete(agentTaskSessions)
-      .where(and(...conditions))
-      .returning()
-      .then((rows) => rows.length);
-  }
-
-  async function ensureRuntimeState(agent: typeof agents.$inferSelect) {
-    const existing = await getRuntimeState(agent.id);
-    if (existing) return existing;
-
-    return db
-      .insert(agentRuntimeState)
-      .values({
-        agentId: agent.id,
-        companyId: agent.companyId,
-        adapterType: agent.adapterType,
-        stateJson: {},
-      })
-      .returning()
-      .then((rows) => rows[0]);
-  }
-
-  async function setRunStatus(
-    runId: string,
-    status: string,
-    patch?: Partial<typeof heartbeatRuns.$inferInsert>,
-  ) {
-    const updated = await db
-      .update(heartbeatRuns)
-      .set({ status, ...patch, updatedAt: new Date() })
-      .where(eq(heartbeatRuns.id, runId))
-      .returning()
-      .then((rows) => rows[0] ?? null);
-
-    if (updated) {
-      publishLiveEvent({
-        companyId: updated.companyId,
-        type: "heartbeat.run.status",
-        payload: {
-          runId: updated.id,
-          agentId: updated.agentId,
-          status: updated.status,
-          invocationSource: updated.invocationSource,
-          triggerDetail: updated.triggerDetail,
-          error: updated.error ?? null,
-          errorCode: updated.errorCode ?? null,
-          startedAt: updated.startedAt ? new Date(updated.startedAt).toISOString() : null,
-          finishedAt: updated.finishedAt ? new Date(updated.finishedAt).toISOString() : null,
-        },
-      });
-    }
-
-    return updated;
-  }
-
-  async function setWakeupStatus(
-    wakeupRequestId: string | null | undefined,
-    status: string,
-    patch?: Partial<typeof agentWakeupRequests.$inferInsert>,
-  ) {
-    if (!wakeupRequestId) return;
-    await db
-      .update(agentWakeupRequests)
-      .set({ status, ...patch, updatedAt: new Date() })
-      .where(eq(agentWakeupRequests.id, wakeupRequestId));
-  }
-
-  async function appendRunEvent(
-    run: typeof heartbeatRuns.$inferSelect,
-    seq: number,
-    event: {
-      eventType: string;
-      stream?: "system" | "stdout" | "stderr";
-      level?: "info" | "warn" | "error";
-      color?: string;
-      message?: string;
-      payload?: Record<string, unknown>;
+  const runLogStore = getRunLogStore();
+  const traceStore = providerTraceStore(db);
+  const secretsSvc = secretService(db);
+  const companySkills = companySkillService(db);
+  const issuesSvc = issueService(db);
+  const treeControlSvc = issueTreeControlService(db);
+  const pluginWorkerManager = options.pluginWorkerManager ?? getRegisteredPluginWorkerManager(db);
+  const executionWorkspacesSvc = executionWorkspaceService(db, { pluginWorkerManager });
+  const environmentsSvc = environmentService(db);
+  const environmentRuntime =
+    options.environmentRuntime ??
+    environmentRuntimeService(db, {
+      pluginWorkerManager,
+    });
+  const instructionCopies = agentInstructionWorkingCopyService(db, { environmentRuntime });
+  const envOrchestrator = environmentRunOrchestrator(db, {
+    pluginWorkerManager,
+    environmentRuntime,
+  });
+  const workspaceOperationsSvc = workspaceOperationService(db);
+  const liveRunExecutions = {
+    has(id: string) {
+      return runningProcesses.has(id) || activeRunExecutions.has(id);
     },
-  ) {
-    const sanitizedMessage = event.message ? redactCurrentUserText(event.message) : event.message;
-    const sanitizedPayload = event.payload ? redactCurrentUserValue(event.payload) : event.payload;
-
-    await db.insert(heartbeatRunEvents).values({
-      companyId: run.companyId,
-      runId: run.id,
-      agentId: run.agentId,
-      seq,
-      eventType: event.eventType,
-      stream: event.stream,
-      level: event.level,
-      color: event.color,
-      message: sanitizedMessage,
-      payload: sanitizedPayload,
-    });
-
-    publishLiveEvent({
-      companyId: run.companyId,
-      type: "heartbeat.run.event",
-      payload: {
-        runId: run.id,
-        agentId: run.agentId,
-        seq,
-        eventType: event.eventType,
-        stream: event.stream ?? null,
-        level: event.level ?? null,
-        color: event.color ?? null,
-        message: sanitizedMessage ?? null,
-        payload: sanitizedPayload ?? null,
-      },
-    });
-  }
-
-  function parseHeartbeatPolicy(agent: typeof agents.$inferSelect) {
-    const runtimeConfig = parseObject(agent.runtimeConfig);
-    const heartbeat = parseObject(runtimeConfig.heartbeat);
-
-    return {
-      enabled: asBoolean(heartbeat.enabled, true),
-      intervalSec: Math.max(0, asNumber(heartbeat.intervalSec, 0)),
-      wakeOnDemand: asBoolean(heartbeat.wakeOnDemand ?? heartbeat.wakeOnAssignment ?? heartbeat.wakeOnOnDemand ?? heartbeat.wakeOnAutomation, true),
-      maxConcurrentRuns: normalizeMaxConcurrentRuns(heartbeat.maxConcurrentRuns),
-    };
-  }
-
-  async function countRunningRunsForAgent(agentId: string) {
-    const [{ count }] = await db
-      .select({ count: sql<number>`count(*)` })
-      .from(heartbeatRuns)
-      .where(and(eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.status, "running")));
-    return Number(count ?? 0);
-  }
-
-  async function claimQueuedRun(run: typeof heartbeatRuns.$inferSelect) {
-    if (run.status !== "queued") return run;
-    const claimedAt = new Date();
-    const claimed = await db
-      .update(heartbeatRuns)
-      .set({
-        status: "running",
-        startedAt: run.startedAt ?? claimedAt,
-        updatedAt: claimedAt,
-      })
-      .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.status, "queued")))
-      .returning()
-      .then((rows) => rows[0] ?? null);
-    if (!claimed) return null;
-
-    publishLiveEvent({
-      companyId: claimed.companyId,
-      type: "heartbeat.run.status",
-      payload: {
-        runId: claimed.id,
-        agentId: claimed.agentId,
-        status: claimed.status,
-        invocationSource: claimed.invocationSource,
-        triggerDetail: claimed.triggerDetail,
-        error: claimed.error ?? null,
-        errorCode: claimed.errorCode ?? null,
-        startedAt: claimed.startedAt ? new Date(claimed.startedAt).toISOString() : null,
-        finishedAt: claimed.finishedAt ? new Date(claimed.finishedAt).toISOString() : null,
-      },
-    });
-
-    await setWakeupStatus(claimed.wakeupRequestId, "claimed", { claimedAt });
-    return claimed;
-  }
-
-  async function finalizeAgentStatus(
-    agentId: string,
-    outcome: "succeeded" | "failed" | "cancelled" | "timed_out",
-  ) {
-    const existing = await getAgent(agentId);
-    if (!existing) return;
-
-    if (existing.status === "paused" || existing.status === "terminated") {
-      return;
-    }
-
-    const runningCount = await countRunningRunsForAgent(agentId);
-    const nextStatus =
-      runningCount > 0
-        ? "running"
-        : outcome === "succeeded" || outcome === "cancelled"
-          ? "idle"
-          : "error";
-
-    const updated = await db
-      .update(agents)
-      .set({
-        status: nextStatus,
-        lastHeartbeatAt: new Date(),
-        updatedAt: new Date(),
-      })
-      .where(eq(agents.id, agentId))
-      .returning()
-      .then((rows) => rows[0] ?? null);
-
-    if (updated) {
-      publishLiveEvent({
-        companyId: updated.companyId,
-        type: "agent.status",
-        payload: {
-          agentId: updated.id,
-          status: updated.status,
-          lastHeartbeatAt: updated.lastHeartbeatAt
-            ? new Date(updated.lastHeartbeatAt).toISOString()
-            : null,
-          outcome,
-        },
-      });
-    }
-  }
-
-  async function reapOrphanedRuns(opts?: { staleThresholdMs?: number }) {
-    const staleThresholdMs = opts?.staleThresholdMs ?? 0;
-    const now = new Date();
-
-    // Find all runs in "queued" or "running" state
-    const activeRuns = await db
-      .select()
-      .from(heartbeatRuns)
-      .where(inArray(heartbeatRuns.status, ["queued", "running"]));
-
-    const reaped: string[] = [];
-
-    for (const run of activeRuns) {
-      if (runningProcesses.has(run.id)) continue;
-
-      // Apply staleness threshold to avoid false positives
-      if (staleThresholdMs > 0) {
-        const refTime = run.updatedAt ? new Date(run.updatedAt).getTime() : 0;
-        if (now.getTime() - refTime < staleThresholdMs) continue;
-      }
-
-      await setRunStatus(run.id, "failed", {
-        error: "Process lost -- server may have restarted",
-        errorCode: "process_lost",
-        finishedAt: now,
-      });
-      await setWakeupStatus(run.wakeupRequestId, "failed", {
-        finishedAt: now,
-        error: "Process lost -- server may have restarted",
-      });
-      const updatedRun = await getRun(run.id);
-      if (updatedRun) {
-        await appendRunEvent(updatedRun, 1, {
-          eventType: "lifecycle",
-          stream: "system",
-          level: "error",
-          message: "Process lost -- server may have restarted",
-        });
-        await releaseIssueExecutionAndPromote(updatedRun);
-      }
-      await finalizeAgentStatus(run.agentId, "failed");
-      await startNextQueuedRunForAgent(run.agentId);
-      runningProcesses.delete(run.id);
-      reaped.push(run.id);
-    }
-
-    if (reaped.length > 0) {
-      logger.warn({ reapedCount: reaped.length, runIds: reaped }, "reaped orphaned heartbeat runs");
-    }
-    return { reaped: reaped.length, runIds: reaped };
-  }
-
-  async function updateRuntimeState(
-    agent: typeof agents.$inferSelect,
-    run: typeof heartbeatRuns.$inferSelect,
-    result: AdapterExecutionResult,
-    session: { legacySessionId: string | null },
-  ) {
-    await ensureRuntimeState(agent);
-    const usage = result.usage;
-    const inputTokens = usage?.inputTokens ?? 0;
-    const outputTokens = usage?.outputTokens ?? 0;
-    const cachedInputTokens = usage?.cachedInputTokens ?? 0;
-    const additionalCostCents = Math.max(0, Math.round((result.costUsd ?? 0) * 100));
-    const hasTokenUsage = inputTokens > 0 || outputTokens > 0 || cachedInputTokens > 0;
-
-    await db
-      .update(agentRuntimeState)
-      .set({
-        adapterType: agent.adapterType,
-        sessionId: session.legacySessionId,
-        lastRunId: run.id,
-        lastRunStatus: run.status,
-        lastError: result.errorMessage ?? null,
-        totalInputTokens: sql`${agentRuntimeState.totalInputTokens} + ${inputTokens}`,
-        totalOutputTokens: sql`${agentRuntimeState.totalOutputTokens} + ${outputTokens}`,
-        totalCachedInputTokens: sql`${agentRuntimeState.totalCachedInputTokens} + ${cachedInputTokens}`,
-        totalCostCents: sql`${agentRuntimeState.totalCostCents} + ${additionalCostCents}`,
-        updatedAt: new Date(),
-      })
-      .where(eq(agentRuntimeState.agentId, agent.id));
-
-    if (additionalCostCents > 0 || hasTokenUsage) {
-      const costs = costService(db);
-      await costs.createEvent(agent.companyId, {
-        agentId: agent.id,
-        provider: result.provider ?? "unknown",
-        model: result.model ?? "unknown",
-        inputTokens,
-        outputTokens,
-        costCents: additionalCostCents,
-        occurredAt: new Date(),
-      });
-    }
-  }
-
-  async function startNextQueuedRunForAgent(agentId: string) {
-    return withAgentStartLock(agentId, async () => {
-      const agent = await getAgent(agentId);
-      if (!agent) return [];
-      const policy = parseHeartbeatPolicy(agent);
-      const runningCount = await countRunningRunsForAgent(agentId);
-      const availableSlots = Math.max(0, policy.maxConcurrentRuns - runningCount);
-      if (availableSlots <= 0) return [];
-
-      const queuedRuns = await db
+  };
+  const budgetHooks = {
+    cancelWorkForScope: cancelBudgetScopeWork,
+  };
+  const recoverLegacyAccountingReceipt = (companyId: string, runId: string) =>
+    recoverLegacyProcessSettlement(db, companyId, runId, id =>
+      !activeRunExecutions.has(id) && !runningProcesses.has(id) && !adapterExecutionControls.has(id)
+      && !processRunCancellationSettlements.has(id) && !failedProcessRunCancellations.has(id));
+  const accountingRecoveryDb = accountingDb(db);
+  const reconcileCostAccounting = createCostAccountingReconciler(accountingRecoveryDb, budgetHooks, async () => {
+    const outcomes = await Promise.allSettled([
+      decisionModelService(accountingRecoveryDb, { budgetHooks }).recoverInterrupted(),
+      promptInjectionPreventionService(accountingRecoveryDb, { budgetHooks }).recoverInterrupted(),
+      responsibilitySummaryModelGenerator(accountingRecoveryDb).recoverInterrupted(),
+    ]);
+    const failed = outcomes.find(outcome => outcome.status === "rejected");
+    if (failed?.status === "rejected") throw failed.reason;
+  });
+  const budgets = budgetService(db, budgetHooks);
+  const recovery = recoveryService(db, {
+    enqueueWakeup,
+    liveRunExecutions,
+    // Bound at call time: the heartbeat recovery module is created below.
+    settleLostRunProcess: scope => recoverActiveExecutions(scope),
+    startSavedWorkRecovery: source => startOverdueWorkspaceRecovery(db, environmentRuntime, resumeRemoteStopComments, source),
+    cancelStalledQueuedRun: createStalledQueuedRunCancel({ setRunStatusFromLive, setWakeupStatus, appendRunEvent, releaseIssueExecutionAndPromote }),
+    settleExplicitContinuationRetry: releaseIssueExecutionAndPromote,
+    scheduleRecoveryRetry: async (runId, outcome) => {
+      const [run] = await db
         .select()
         .from(heartbeatRuns)
-        .where(and(eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.status, "queued")))
-        .orderBy(asc(heartbeatRuns.createdAt))
-        .limit(availableSlots);
-      if (queuedRuns.length === 0) return [];
+        .where(eq(heartbeatRuns.id, runId));
+      if (!run) return null;
+      const agent = await getAgent(run.agentId);
+      if (!agent || agent.companyId !== run.companyId) return null;
+      const result = await scheduleBoundedRetryForRun(run, agent);
+      // The scheduler's own lane verdict, so the sweep reports exhaustion even
+      // when its lane (for example interrupted_preparation after cleanup)
+      // differs from the synchronous budget check below.
+      if (outcome && result.outcome === "retry_exhausted") outcome.retryExhausted = true;
+      if (outcome && result.outcome === "not_scheduled" && "errorCode" in result
+        && result.errorCode === "continuation_user_authorization_missing") outcome.continuationRefused = true;
+      return result.outcome === "scheduled" ? result.run : null;
+    },
+    // Mirrors scheduleBoundedRetryForRun's transient budget check: a failed
+    // or interrupted run that has already consumed every bounded transient
+    // attempt cannot be retried again through this lane.
+    transientRetryBudgetSpent: failedRunRetryBudgetSpent,
+    ownsPreparationRetry: failedPreparationOwnsBoundedRetry,
+  });
+  const runDispatch = createRunDispatch(db);
+  const {
+    scheduleBoundedRetryForRun,
+    timerClaimWasFirstHeartbeat,
+    scheduleInteractionContinuationInfrastructureRetryIfEligible,
+    findSharedWorkspaceHolder,
+    findExecutionWorkspaceHolder,
+    finalizeAiConnectionBusyDeferral,
+    finalizeWorkspaceBusyDeferral,
+    finalizeAgentDirectoryBusyDeferral,
+    promoteDueScheduledRetries,
+    nextScheduledRetryAt,
+    retryScheduledRetryNow,
+    scheduleBoundedRetry,
+  } = createHeartbeatRetries(db, {
+    appendRunEvent,
+    escalatePlanApprovalResumeFailureNeedsAttention,
+    getAgentInvokability,
+    runDispatch,
+    resolveSessionBeforeForWakeup,
+    resolveResponsibleUserIdForRunContext,
+    recordPlanApprovalResumeFailureRetry,
+    setRunStatusIfRunning,
+    setWakeupStatus,
+    getRun,
+    getAgent,
+    releaseIssueExecutionAndPromote,
+    finalizeAgentStatus,
+    getWorktreeExecutionCutoff,
+    applyRunDispatchPostCommitEffects,
+  });
 
-      const claimedRuns: Array<typeof heartbeatRuns.$inferSelect> = [];
-      for (const queuedRun of queuedRuns) {
-        const claimed = await claimQueuedRun(queuedRun);
-        if (claimed) claimedRuns.push(claimed);
+  const {
+    registerResidualRecoveryWork: registerResidualRecoveryOwner,
+    sweepPendingCleanupLeases,
+    markNativeOwnershipUnverified,
+    prepareHotRestartShutdown,
+    reconcileHotRestartAdoption,
+    recoverNativeRunsAfterRestart,
+    recoverActiveExecutions,
+    reapOrphanedRuns,
+    sweepOrphanedActiveLeases,
+    drainRunningRunsForShutdown,
+    handOffNativeRunsForShutdown,
+    registerScheduledRetryCancellationWork,
+    registerRetainedNativeSessionCleanupWork,
+    registerNativeWorkspaceFinalizationWork,
+    registerNativeEnvironmentSettlementWork,
+  } = createHeartbeatRecovery(db, {
+    pluginWorkerManager,
+    enterShutdown: () => { shutdownInProgress = true; },
+    scheduleBoundedRetryForRun,
+    appendRunEvent,
+    environmentRuntime,
+    scheduleNativeSessionResumeDispatch,
+    getRun,
+    getRunWorkspaceSettlement,
+    executeRun,
+    activeRunExecutionPromises,
+    cancelHeartbeatNativeRun,
+    terminateHeartbeatRunProcess,
+    setRunStatusIfRunning,
+    mergeRunStopMetadataForAgent,
+    setWakeupStatus,
+    classifyAndPersistRunLiveness,
+    releaseEnvironmentLeasesForRun,
+    releaseIssueExecutionAndPromote,
+    finalizeAgentStatus,
+    timerClaimWasFirstHeartbeat,
+    environmentsSvc,
+    acknowledgeRemoteStop,
+    resumeRemoteStopComments,
+    setRunStatusFromLive,
+    instructionCopies,
+    dispatchPendingNativeStatusWakeups,
+    runtimeEnv,
+    cancelRunInternal,
+    activeRunExecutions,
+    setRunStatus,
+    getAgent,
+    scheduleInteractionContinuationInfrastructureRetryIfEligible,
+    startNextQueuedRunForAgent,
+  });
+
+  // Applies the post-commit effects a run-dispatch operation returns, on a
+  // best-effort basis, exactly as this service publishes them for every
+  // other run write. A publish failure never rolls back the write that
+  // already committed.
+  function applyRunDispatchPostCommitEffects(effects: PostCommitEffect[]) {
+    for (const effect of effects) {
+      if (effect.kind === "run_queued") {
+        publishLiveEvent({
+          companyId: effect.companyId,
+          type: "heartbeat.run.queued",
+          payload: {
+            runId: effect.runId,
+            agentId: effect.agentId,
+            invocationSource: effect.invocationSource,
+            triggerDetail: effect.triggerDetail,
+            wakeupRequestId: effect.wakeupRequestId,
+          },
+        });
+      } else {
+        publishLiveEvent({
+          companyId: effect.companyId,
+          type: "heartbeat.run.status",
+          payload: buildHeartbeatRunStatusLiveEventPayload({
+            id: effect.runId,
+            agentId: effect.agentId,
+            status: effect.status,
+            invocationSource: effect.invocationSource,
+            triggerDetail: effect.triggerDetail,
+            error: effect.error,
+            errorCode: effect.errorCode,
+            startedAt: effect.startedAt,
+            finishedAt: effect.finishedAt,
+            resultJson: effect.result,
+            contextSnapshot: { source: effect.contextSource },
+          }),
+        });
+        publishRunLifecyclePluginEventData(effect);
+        if (
+          isHeartbeatRunTerminalStatus(effect.status) &&
+          effect.previousStatus !== effect.status
+        ) {
+          clearHeartbeatRunRuntimeStatus(effect.runId);
+          void emitAgentTaskRunById(db, {
+            runId: effect.runId,
+            companyId: effect.companyId,
+          });
+        }
       }
-      if (claimedRuns.length === 0) return [];
+    }
+  }
 
-      for (const claimedRun of claimedRuns) {
-        void executeRun(claimedRun.id).catch((err) => {
-          logger.error({ err, runId: claimedRun.id }, "queued heartbeat execution failed");
+  // The wake-queue module's plain snapshots hold only the fields the release
+  // decision needs; escalation needs the full row, so this re-reads both by
+  // id after the release transaction has committed. Returns null when either
+  // row is gone, so both escalation adapters below skip the escalation call.
+  async function loadStrandedEscalationRows(input: {
+    issue: WakeQueueIssueSnapshot;
+    latestRun: WakeQueueRunSnapshot;
+  }) {
+    const [issueRow] = await db
+      .select()
+      .from(issues)
+      .where(and(eq(issues.id, input.issue.id), eq(issues.companyId, input.issue.companyId)));
+    const [runRow] = await db
+      .select()
+      .from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.id, input.latestRun.id), eq(heartbeatRuns.companyId, input.latestRun.companyId)));
+    if (!issueRow || !runRow) return null;
+    return { issueRow, runRow };
+  }
+
+  // Reproduces `adapters/postgres.ts`'s former `buildBlockedRecoveryNotice`
+  // four-arm switch, now built once here from the full run row this file
+  // already re-reads through `loadStrandedEscalationRows`.
+  function buildStrandedRecoveryNoticeForKind(
+    noticeKind: ReleaseRecoveryBlockedNoticeKind,
+    input: { issueStatus: "todo" | "in_progress"; runRow: typeof heartbeatRuns.$inferSelect },
+  ): {
+    notice: StrandedRecoveryNoticeSeed;
+    recoveryCause:
+      | typeof WORKSPACE_VALIDATION_RECOVERY_CAUSE
+      | typeof CONFIGURATION_INCOMPLETE_RECOVERY_CAUSE
+      | typeof EXECUTION_REVIEW_PARTICIPANT_RECOVERY_CAUSE
+      | undefined;
+  } {
+    if (noticeKind === "workspace_validation") {
+      return { notice: buildWorkspaceValidationRecoveryNoticeSeed(), recoveryCause: WORKSPACE_VALIDATION_RECOVERY_CAUSE };
+    }
+    if (noticeKind === "configuration_incomplete") {
+      const configurationIncomplete = parseObject(parseObject(input.runRow.resultJson).configurationIncomplete);
+      return {
+        notice: buildConfigurationIncompleteRecoveryNoticeSeed(
+          Object.keys(configurationIncomplete).length > 0 ? configurationIncomplete : null,
+        ),
+        recoveryCause: CONFIGURATION_INCOMPLETE_RECOVERY_CAUSE,
+      };
+    }
+    if (noticeKind === "execution_review_participant") {
+      return {
+        notice: buildExecutionReviewParticipantRecoveryNoticeSeed(),
+        recoveryCause: EXECUTION_REVIEW_PARTICIPANT_RECOVERY_CAUSE,
+      };
+    }
+    return {
+      notice: buildImmediateExecutionPathRecoveryNoticeSeed({
+        status: input.issueStatus,
+        workspaceProviderFailure: readWorkspaceProviderFailure(input.runRow.resultJson),
+      }),
+      recoveryCause: undefined,
+    };
+  }
+
+  const wakeQueue = createWakeQueue(db, {
+    resolveResponsibleUserId: async (input, reader) => {
+      // `input.issue` is the wake-queue module's own transaction-scoped
+      // snapshot; using it here, instead of re-reading the issue through
+      // `getIssueExecutionContext`, keeps this read off a second connection
+      // while the module's transaction is open, and keeps it seeing the
+      // in-transaction issue status rather than a stale one.
+      return resolveResponsibleUserIdForRunSeed({
+        companyId: input.companyId,
+        contextSnapshot: input.contextSnapshot,
+        issueContext: input.issue,
+        // The wake-queue module's port type widens `env` to `unknown` so its
+        // application layer stays free of this file's routine env type; the
+        // value always comes from this file's own getRoutineEnvForExecutionIssue.
+        routineEnvContext: input.routineEnvContext as Awaited<
+          ReturnType<typeof getRoutineEnvForExecutionIssue>
+        >,
+        requestedByActorType: input.requestedByActorType,
+        requestedByActorId: input.requestedByActorId,
+        source: input.source as WakeupOptions["source"],
+        triggerDetail: input.triggerDetail as WakeupOptions["triggerDetail"],
+        existingRunResponsibleUserId: input.existingRunResponsibleUserId,
+      }, reader);
+    },
+    getRoutineEnv: async (input, reader) => {
+      // Same reason as `resolveResponsibleUserId` above: use the passed-in
+      // transaction-scoped issue snapshot instead of reading the issue again.
+      return getRoutineEnvForExecutionIssue(input.companyId, input.issue, reader);
+    },
+    resolveSessionBeforeForWakeup: async (input, reader) => {
+      // Scoped to this port only, so a wake-queue agent id can never resolve
+      // a session against another company's agent row. The shared `getAgent`
+      // helper below has no company predicate, so this reads the agent
+      // directly with the company named in its own `WHERE` clause.
+      const agent = await reader
+        .select()
+        .from(agents)
+        .where(and(eq(agents.id, input.agentId), eq(agents.companyId, input.companyId)))
+        .then((rows) => rows[0] ?? null);
+      if (!agent) return null;
+      return resolveSessionBeforeForWakeup(agent, input.taskKey, reader);
+    },
+    // These four helpers stay in this file today; the wake-queue module
+    // receives them here so it never imports this file, the service it is
+    // extracted from.
+    wakeAdmissionHelpers: {
+      filterZombieCoalesceTarget,
+      mergeCoalescedContextSnapshot,
+      shouldDeferFollowupWakeForSameIssue,
+      shouldQueueFollowupForRunningIssueWake,
+    },
+    recovery: {
+      escalateStrandedAssignedIssue: async (input) => {
+        const rows = await loadStrandedEscalationRows(input);
+        if (!rows) return;
+        const { notice, recoveryCause } = buildStrandedRecoveryNoticeForKind(input.noticeKind, {
+          issueStatus: input.issue.status === "todo" ? "todo" : "in_progress",
+          runRow: rows.runRow,
+        });
+        await recovery.escalateStrandedAssignedIssue({
+          issue: rows.issueRow,
+          previousStatus: input.previousStatus,
+          latestRun: rows.runRow,
+          notice,
+          recoveryCause,
+        });
+      },
+      escalateStrandedRecoveryIssueInPlace: async (input) => {
+        const rows = await loadStrandedEscalationRows(input);
+        if (!rows) return;
+        await recovery.escalateStrandedRecoveryIssueInPlace({
+          issue: rows.issueRow,
+          previousStatus: input.previousStatus,
+          latestRun: rows.runRow,
+        });
+      },
+    },
+  });
+
+  const claimedRunPrefetchCache = createClaimedRunPrefetchCache();
+
+  const heartbeatQueue = createHeartbeatQueue(db, {
+    onClaimedRunPrefetch: (claimedRun, claimedAgent) => {
+      claimedRunPrefetchCache.capture(claimedRun, claimedAgent);
+    },
+    canStartNewExternalBotWork: async agent => {
+      if (agent.adapterType !== "paperclip_runner" || agent.adapterConfig.provider !== "grok_bot") return true;
+      const aiConnection = aiRuntimeConnectionBindingSchema.safeParse(agent.runtimeConfig?.aiConnection);
+      if (aiConnection.success && aiConnection.data.mode === "router") return true;
+      return dotRunnerBroker(db).canStartNewWork(agent.companyId, agent.id,
+        readNonEmptyString(agent.adapterConfig.externalBindingId) ?? "");
+    },
+    applyWakeQueuePostCommitEffects,
+    setRunStatusFromLive,
+    setWakeupStatus,
+    appendRunEvent,
+    releaseIssueExecutionAndPromote,
+    issuesSvc,
+    options,
+    publishRunLifecyclePluginEvent,
+    finalizeAgentStatus,
+    getAgent,
+    cancelRunInternal,
+    toAgentOrgRow,
+    getAgentInvokability,
+    budgets,
+    activeRunExecutions,
+    treeControlSvc,
+    runDispatch,
+    applyRunDispatchPostCommitEffects,
+    resolveResponsibleUserIdForRun,
+    getIssueExecutionContext,
+    isHeartbeatRunTerminalStatus,
+    liveRunExecutions,
+    getSchedulingSuppression,
+    // A newer server that already starts runs takes new run starts during a deploy overlap.
+    isRunAdmissionClosed: () => shutdownInProgress || isProcessRunAdmissionClosed()
+      || (options.runStartHandover ? options.runStartHandover.isYielding() : isYieldingRunStarts()),
+    refreshRunAdmission: () => options.runStartHandover ? options.runStartHandover.refreshIfStale() : refreshRunStartYieldIfStale(),
+    resumeExecutionWaitComments,
+    getWorktreeExecutionCutoff,
+    resumeQueuedCommentInterrupt,
+    resumeSavedLegacyComments,
+    cancelActiveForAgentInternal,
+    listCompanyAgentOrgRows,
+    executeRun,
+    activeRunExecutionPromises,
+    activeWakeupPromises,
+    instanceSettings,
+    getRun,
+    sweepPendingCleanupLeases,
+    resolveExplicitResumeSessionOverride,
+    resolveSessionBeforeForWakeup,
+    hasResolvablePriorSessionWorkspaceForWake,
+    getRoutineEnvForExecutionIssue,
+    resolveResponsibleUserIdForRunSeed,
+    formatIssueIdentifierLink,
+    wakeQueue,
+    isSameTaskScope,
+    runTaskKey,
+    filterZombieCoalesceTarget,
+  });
+
+  const {
+    releaseRunClaimedJustBeforeSuppression,
+    claimQueuedRun,
+    withChatControlRecoveryGate,
+    trackWakeup,
+    resumeQueuedRuns,
+    parseHeartbeatPolicy,
+    nextTimerHeartbeatAt,
+    claimDueTimerHeartbeat,
+  } = heartbeatQueue;
+
+  // Earlier factories capture these callbacks before queue construction.
+  function enqueueWakeup(...args: Parameters<typeof heartbeatQueue.enqueueWakeup>) {
+    return heartbeatQueue.enqueueWakeup(...args);
+  }
+
+  function startNextQueuedRunForAgent(...args: Parameters<typeof heartbeatQueue.startNextQueuedRunForAgent>) {
+    return heartbeatQueue.startNextQueuedRunForAgent(...args);
+  }
+
+  function dispatchPendingNativeStatusWakeups(...args: Parameters<typeof heartbeatQueue.dispatchPendingNativeStatusWakeups>) {
+    return heartbeatQueue.dispatchPendingNativeStatusWakeups(...args);
+  }
+
+  function resumeQueuedRunsAfterDrain(...args: Parameters<typeof heartbeatQueue.resumeQueuedRunsAfterDrain>) {
+    for (const pending of nativeRecoveryDeadlines.values()) {
+      pending.rearm();
+    }
+    const promise = heartbeatQueue.resumeQueuedRunsAfterDrain(...args);
+    activeWakeupPromises.add(promise);
+    void promise.then(
+      () => { activeWakeupPromises.delete(promise); },
+      () => { activeWakeupPromises.delete(promise); },
+    );
+    return promise;
+  }
+
+  // Counted as a pending wake so drain and upgrade readiness see it in flight.
+  function resumeFreshQueuedRunsAtStartup() {
+    const promise = heartbeatQueue.resumeFreshQueuedRunsAtStartup();
+    activeWakeupPromises.add(promise);
+    void promise.then(
+      () => { activeWakeupPromises.delete(promise); },
+      () => { activeWakeupPromises.delete(promise); },
+    );
+    return promise;
+  }
+
+  const runLifecycle = createHeartbeatLifecycle(db, {
+    issuesSvc,
+    recovery,
+    companySkills,
+    getRunStatus,
+    emitTerminalAgentTaskRun,
+    getIssueExecutionContext,
+    budgets,
+    enqueueWakeup,
+    getCurrentUserRedactionOptions,
+    treeControlSvc,
+    getAgentInvokability,
+    resolveSessionBeforeForWakeup,
+    resolveResponsibleUserIdForRunContext,
+    ensureRuntimeState,
+    budgetHooks,
+  });
+
+  const {
+    persistRunProcessMetadata,
+    recordCurrentHeartbeatRunRuntimeProgress,
+    completeSkillTestRunForHeartbeatOutcome,
+    refreshContinuationSummaryForRun,
+    findRunIssueComment,
+    findLatestCompletedFinalAgentMessage,
+    parseMaxTurnContinuationPolicy,
+    finalizeIssueCommentPolicy,
+    handleIssueReviewPathDisposition,
+    handleRunLivenessContinuation,
+    handleSuccessfulRunHandoff,
+    updateRuntimeState,
+    terminalizeRunOnLeaseRelease,
+    clearDetachedRunWarning,
+  } = runLifecycle;
+
+  // Earlier factories capture these callbacks before lifecycle construction.
+  function appendRunEvent(...args: Parameters<typeof runLifecycle.appendRunEvent>) {
+    return runLifecycle.appendRunEvent(...args);
+  }
+
+  function appendRunEventBatch(...args: Parameters<typeof runLifecycle.appendRunEventBatch>) {
+    return runLifecycle.appendRunEventBatch(...args);
+  }
+
+  function escalatePlanApprovalResumeFailureNeedsAttention(...args: Parameters<typeof runLifecycle.escalatePlanApprovalResumeFailureNeedsAttention>) {
+    return runLifecycle.escalatePlanApprovalResumeFailureNeedsAttention(...args);
+  }
+
+  function recordPlanApprovalResumeFailureRetry(...args: Parameters<typeof runLifecycle.recordPlanApprovalResumeFailureRetry>) {
+    return runLifecycle.recordPlanApprovalResumeFailureRetry(...args);
+  }
+
+  function setRunStatusIfRunning(...args: Parameters<typeof runLifecycle.setRunStatusIfRunning>) {
+    return runLifecycle.setRunStatusIfRunning(...args);
+  }
+
+  function setWakeupStatus(...args: Parameters<typeof runLifecycle.setWakeupStatus>) {
+    return runLifecycle.setWakeupStatus(...args);
+  }
+
+  function mergeRunStopMetadataForAgent(...args: Parameters<typeof runLifecycle.mergeRunStopMetadataForAgent>) {
+    return runLifecycle.mergeRunStopMetadataForAgent(...args);
+  }
+
+  function classifyAndPersistRunLiveness(...args: Parameters<typeof runLifecycle.classifyAndPersistRunLiveness>) {
+    return runLifecycle.classifyAndPersistRunLiveness(...args);
+  }
+
+  function setRunStatusFromLive(...args: Parameters<typeof runLifecycle.setRunStatusFromLive>) {
+    return runLifecycle.setRunStatusFromLive(...args);
+  }
+
+  function setRunStatus(...args: Parameters<typeof runLifecycle.setRunStatus>) {
+    return runLifecycle.setRunStatus(...args);
+  }
+
+  function publishRunLifecyclePluginEventData(...args: Parameters<typeof runLifecycle.publishRunLifecyclePluginEventData>) {
+    return runLifecycle.publishRunLifecyclePluginEventData(...args);
+  }
+
+  function publishRunLifecyclePluginEvent(...args: Parameters<typeof runLifecycle.publishRunLifecyclePluginEvent>) {
+    return runLifecycle.publishRunLifecyclePluginEvent(...args);
+  }
+
+  const runControl = createHeartbeatRunControl(db, {
+    scheduleBoundedRetry,
+    verifyStartupCleanup: async run => {
+      await verifyNativeStartupCleanup(db, run, () => envOrchestrator.releaseForRun({
+        heartbeatRunId: run.id, companyId: run.companyId, agentId: run.agentId, status: "expired",
+        cancelActiveWork: true, providerResourceDisposition: "destroy",
+      }));
+      const marker = readNativeStartupCleanup(run)!;
+      await pluginWorkerManager?.retireStartup?.(marker.contextId);
+    },
+    getRun,
+    getRunCleanupState,
+    getRunExecutionWait,
+    options,
+    envOrchestrator,
+    activeRunExecutions,
+    enqueueWakeup,
+    getAgent,
+    sweepPendingCleanupLeases,
+    getSchedulingSuppression,
+    wakeQueue,
+    applyWakeQueuePostCommitEffects,
+    processRunCancellationSettlements,
+    mergeRunStopMetadataForAgent,
+    setRunStatusFromLive,
+    failedProcessRunCancellations,
+    setWakeupStatus,
+    appendRunEvent,
+    finalizeAgentStatus,
+    timerClaimWasFirstHeartbeat,
+    startNextQueuedRunForAgent,
+    setRunStatus,
+  });
+
+  const {
+    cancelInvocationsForAgentsInternal,
+  } = runControl;
+
+  // Earlier factories capture these callbacks before run-control construction.
+  function cancelBudgetScopeWork(...args: Parameters<typeof runControl.cancelBudgetScopeWork>) {
+    return runControl.cancelBudgetScopeWork(...args);
+  }
+
+  function releaseIssueExecutionAndPromote(...args: Parameters<typeof runControl.releaseIssueExecutionAndPromote>) {
+    return runControl.releaseIssueExecutionAndPromote(...args);
+  }
+
+  function releaseEnvironmentLeasesForRun(...args: Parameters<typeof runControl.releaseEnvironmentLeasesForRun>) {
+    return runControl.releaseEnvironmentLeasesForRun(...args);
+  }
+
+  function acknowledgeRemoteStop(...args: Parameters<typeof runControl.acknowledgeRemoteStop>) {
+    return runControl.acknowledgeRemoteStop(...args);
+  }
+
+  function resumeRemoteStopComments(...args: Parameters<typeof runControl.resumeRemoteStopComments>) {
+    return runControl.resumeRemoteStopComments(...args);
+  }
+  // The interrupted-preparation ownership kind settles a hold, then replays the
+  // preparation through this same resume path (bounded, uncharged retry).
+  const resumeSettledRun = async ({ companyId, runId }: { companyId: string; runId: string }) => {
+    const run = await getRun(runId);
+    if (run && run.companyId === companyId) await resumeRemoteStopComments(run);
+  };
+  registerHeldPreparationResumer(resumeSettledRun);
+  registerCompletedTurnCleanupResumer(resumeSettledRun);
+
+  function cancelRunInternal(...args: Parameters<typeof runControl.cancelRunInternal>) {
+    return runControl.cancelRunInternal(...args);
+  }
+
+  function resumeExecutionWaitComments(...args: Parameters<typeof runControl.resumeExecutionWaitComments>) {
+    return runControl.resumeExecutionWaitComments(...args);
+  }
+
+  function resumeQueuedCommentInterrupt(...args: Parameters<typeof runControl.resumeQueuedCommentInterrupt>) {
+    return runControl.resumeQueuedCommentInterrupt(...args);
+  }
+
+  function resumeSavedLegacyComments(...args: Parameters<typeof runControl.resumeSavedLegacyComments>) {
+    return runControl.resumeSavedLegacyComments(...args);
+  }
+
+  function cancelActiveForAgentInternal(...args: Parameters<typeof runControl.cancelActiveForAgentInternal>) {
+    return runControl.cancelActiveForAgentInternal(...args);
+  }
+
+  // Applies the post-commit effects a wake-queue release returns, exactly as
+  // the original release function did before its writes moved into that
+  // module: publish + dispatch a promoted or recovery run, log a reopened
+  // issue's activity entry.
+  async function applyWakeQueuePostCommitEffects(effects: WakeQueuePostCommitEffect[]) {
+    for (const effect of effects) {
+      if (effect.kind === "conversation_retry_requested") {
+        const [source] = await db.select().from(heartbeatRuns).where(and(
+          eq(heartbeatRuns.companyId, effect.companyId), eq(heartbeatRuns.id, effect.runId),
+        ));
+        const agent = source ? await getAgent(source.agentId) : null;
+        if (source && agent && agent.companyId === source.companyId) {
+          const retry = await scheduleBoundedRetryForRun(source, agent, effect.reviewParticipant ? {
+            retryReason: EXECUTION_REVIEW_PARTICIPANT_RECOVERY_RETRY_REASON,
+            wakeReason: EXECUTION_REVIEW_PARTICIPANT_RECOVERY_WAKE_REASON,
+          } : undefined);
+          const issueId = readNonEmptyString(source.contextSnapshot?.issueId);
+          if (retry.outcome !== "scheduled" && source.contextSnapshot?.explicitUserContinuation && issueId &&
+              !adapterExecutionControls.has(source.id) && !(await getExecutionBlocker(db, source.companyId, issueId))) {
+            // Cleanup has settled, so exhaustion or revoked/missing authority
+            // must not retain a terminal claim. Do not request another retry.
+            const settled = await wakeQueue.releaseIssueExecution({ companyId: source.companyId,
+              runId: source.id, now: new Date(), suppressImmediateRecovery: true });
+            await applyWakeQueuePostCommitEffects(settled.postCommitEffects);
+          }
+        }
+      } else if (effect.kind === "run_queued") {
+        publishLiveEvent({
+          companyId: effect.run.companyId,
+          type: "heartbeat.run.queued",
+          payload: {
+            runId: effect.run.id,
+            agentId: effect.run.agentId,
+            invocationSource: effect.run.invocationSource,
+            triggerDetail: effect.run.triggerDetail,
+            wakeupRequestId: effect.run.wakeupRequestId,
+          },
+        });
+        await startNextQueuedRunForAgent(effect.run.agentId);
+      } else {
+        await logActivity(db, {
+          companyId: effect.companyId,
+          actorType: "system",
+          actorId: "heartbeat",
+          agentId: effect.agentId,
+          runId: effect.runId,
+          action: "issue.updated",
+          entityType: "issue",
+          entityId: effect.issueId,
+          details: {
+            status: "todo",
+            reopened: true,
+            reopenedFrom: effect.reopenedFrom,
+            source: "deferred_comment_wake",
+            identifier: effect.identifier,
+          },
         });
       }
-      return claimedRuns;
+    }
+  }
+
+  const taskWatchdogs = taskWatchdogService(db, { enqueueWakeup });
+  async function getAgentInvokability(
+    agent: typeof agents.$inferSelect | null | undefined,
+  ) {
+    return evaluateAgentInvokabilityFromDb(db, agent);
+  }
+
+  const {
+    triggerIssueMonitor,
+    tickTimers,
+    tickAgentTimers,
+    nextAgentTimerAt,
+    tickIssueMonitors,
+    nextIssueMonitorAt,
+    recoverActiveSessionGoals,
+    recoverPendingSessionGoalActions,
+  } = createHeartbeatScheduling(db, {
+    issuesSvc,
+    enqueueWakeup,
+    getRun,
+    getAgent,
+    scheduleBoundedRetryForRun,
+    getSchedulingSuppression,
+    getWorktreeExecutionCutoff,
+    toAgentOrgRow,
+    groupAgentOrgRowsByCompany,
+    parseHeartbeatPolicy,
+    nextTimerHeartbeatAt,
+    claimDueTimerHeartbeat,
+  });
+
+  const {
+    resolveReusedGitWorkspaceAnchor,
+    resolveWorkspaceForRun,
+  } = createHeartbeatWorkspaceResolver(db);
+
+  // Emits agent.task_run for a run write that just reached a terminal
+  // status, unless the write only re-set a status the run already had (a
+  // status-preserving patch, such as a livenessReason update on a run that
+  // finished earlier). Only a genuine transition into a terminal status
+  // emits. The emission runs in the background: it never blocks the
+  // caller's remaining lifecycle work, because emitAgentTaskRun never
+  // throws (it logs and swallows its own failures).
+  function emitTerminalAgentTaskRun(
+    updated: typeof heartbeatRuns.$inferSelect,
+    previousStatus: string | null,
+    failureReport?: RunFailureReportOptions,
+  ) {
+    if (!isHeartbeatRunTerminalStatus(updated.status)) return;
+    if (previousStatus === updated.status) return;
+    clearHeartbeatRunRuntimeStatus(updated.id);
+    void emitAgentTaskRun(db, updated);
+    void reportRunFailure(db, updated, failureReport);
+  }
+
+  async function reconcileStrandedAssignedIssues(opts?: Parameters<typeof recovery.reconcileStrandedAssignedIssues>[0]) {
+    return recovery.reconcileStrandedAssignedIssues({
+      ...opts,
+      issueCreatedAtGte: await getWorktreeExecutionCutoff(),
     });
   }
 
-  async function executeRun(runId: string) {
-    let run = await getRun(runId);
-    if (!run) return;
+  async function sweepStaleIssueLocks(opts?: Parameters<typeof recovery.sweepStaleIssueLocks>[0]) {
+    return recovery.sweepStaleIssueLocks(opts);
+  }
+
+  function issueIdFromRunContext(contextSnapshot: unknown) {
+    const context = parseObject(contextSnapshot);
+    return (
+      readNonEmptyString(context.issueId) ?? readNonEmptyString(context.taskId)
+    );
+  }
+
+  function issueIdFromWakePayload(payload: unknown) {
+    const parsed = parseObject(payload);
+    const nestedContext = parseObject(parsed[DEFERRED_WAKE_CONTEXT_KEY]);
+    return (
+      readNonEmptyString(parsed.issueId) ??
+      readNonEmptyString(nestedContext.issueId) ??
+      readNonEmptyString(nestedContext.taskId)
+    );
+  }
+
+  async function scanSilentActiveRuns(opts?: {
+    now?: Date;
+    companyId?: string;
+  }) {
+    return recovery.scanSilentActiveRuns({
+      ...opts,
+      issueCreatedAtGte: await getWorktreeExecutionCutoff(),
+    });
+  }
+
+  async function reconcileTaskWatchdogs(opts?: Parameters<typeof taskWatchdogs.reconcileTaskWatchdogs>[0]) {
+    return taskWatchdogs.reconcileTaskWatchdogs({
+      ...opts,
+      issueCreatedAtGte: await getWorktreeExecutionCutoff(),
+    });
+  }
+
+  async function buildRunOutputSilence(
+    run: Pick<
+      typeof heartbeatRuns.$inferSelect,
+      | "id"
+      | "companyId"
+      | "status"
+      | "lastOutputAt"
+      | "lastOutputSeq"
+      | "lastOutputStream"
+      | "processStartedAt"
+      | "startedAt"
+      | "createdAt"
+    >,
+    now = new Date(),
+  ) {
+    return recovery.buildRunOutputSilence(run, now);
+  }
+
+  async function buildRunOutputSilences(
+    runs: ReadonlyArray<Pick<
+      typeof heartbeatRuns.$inferSelect,
+      | "id"
+      | "companyId"
+      | "status"
+      | "lastOutputAt"
+      | "lastOutputSeq"
+      | "lastOutputStream"
+      | "processStartedAt"
+      | "startedAt"
+      | "createdAt"
+    >>,
+    now = new Date(),
+    options?: Parameters<typeof recovery.buildRunOutputSilences>[2],
+  ) {
+    return recovery.buildRunOutputSilences(runs, now, options);
+  }
+
+  async function reconcileResolvedDependencyWakes(opts?: Parameters<typeof recovery.reconcileResolvedDependencyWakeBackstop>[0]) {
+    return recovery.reconcileResolvedDependencyWakeBackstop(opts);
+  }
+
+  // Await every background heartbeat execution that is currently in flight. A
+  // draining run can, in its finally block, promote and dispatch the next queued
+  // run for the same agent — that follow-up execution is registered in the set
+  // before the parent promise settles, so we loop until the set is empty rather
+  // than snapshotting once. Callers use this to guarantee no run is still
+  // writing rows/events (graceful shutdown, deterministic test teardown).
+  //
+  // Await in-flight wakeup promises first. A wakeup resolves only after it
+  // registers its run execution, so a wake that is still before run registration
+  // is invisible to activeRunExecutionPromises alone. Awaiting the wakeup promise
+  // closes that window: once it settles, any run it dispatched is already in
+  // activeRunExecutionPromises, and the second await drains that run. A wakeup or
+  // a run can add more entries as it settles, so loop until both sets are empty.
+  async function drainActiveRunExecutions() {
+    for (const timer of nativeSessionResumeDispatchTimers.values()) {
+      clearTimeout(timer);
+    }
+    nativeSessionResumeDispatchTimers.clear();
+    const resumeDispatchDue = () => [...nativeSessionResumeDispatchTimers.values()]
+      .some((timer) => (nativeSessionResumeDispatchDueAt.get(timer) ?? Infinity) <= Date.now());
+    for (;;) {
+      if (
+        activeWakeupPromises.size > 0 ||
+        activeNativeResumeDispatches.size > 0 ||
+        activeRunExecutionPromises.size > 0
+      ) {
+        await Promise.allSettled([...activeWakeupPromises]);
+        await Promise.allSettled([...activeNativeResumeDispatches]);
+        await Promise.all([...activeRunExecutionPromises]);
+        continue;
+      }
+      // Work that settled during the drain can arm an immediate resume
+      // dispatch. It is pending work: let it fire, then drain what it starts.
+      if (!resumeDispatchDue()) return;
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    }
+  }
+
+  // Native ownership waits survive a temporary drain without adding a polling
+  // loop. A process restart rediscovers the same deadlines from coordinator rows.
+  function scheduleNativeSessionResumeDispatch(
+    runId: string,
+    nextAttemptAt: Date,
+    mode?: "restart",
+  ) {
+    const pending = { rearm: () => scheduleNativeSessionResumeDispatch(runId, nextAttemptAt, mode) };
+    nativeRecoveryDeadlines.set(runId, pending);
+    const prior = nativeSessionResumeDispatchTimers.get(runId);
+    if (prior) clearTimeout(prior);
+    const delayMs = Math.max(0, nextAttemptAt.getTime() - Date.now());
+    const timer = setTimeout(() => {
+      if (nativeSessionResumeDispatchTimers.get(runId) !== timer) return;
+      nativeSessionResumeDispatchTimers.delete(runId);
+      const dispatchWork: Promise<void> = (async () => {
+        if ((await getSchedulingSuppression()).suppressed) return;
+        if (nativeRecoveryDeadlines.get(runId) !== pending) return;
+        if (options.runStartHandover ? options.runStartHandover.isYielding() : isYieldingRunStarts()) {
+          scheduleNativeSessionResumeDispatch(runId, new Date(Date.now() + RUN_START_YIELD_RECHECK_MS), mode);
+          return;
+        }
+        nativeRecoveryDeadlines.delete(runId);
+        if (mode === "restart") {
+          await recoverNativeRunsAfterRestart(new Date(), [runId]);
+          return;
+        }
+        await dispatchNativeSessionResumptions({
+          db,
+          runnerInstanceId:
+            runtimeEnv.PAPERCLIP_INSTANCE_ID?.trim() || "paperclip-heartbeat",
+          runIds: [runId],
+          dispatch: (claim) => {
+            const execution = executeRun(claim.runId, {
+              nativeLeaseOwner: claim.leaseOwner,
+              nativeResumeClaim: { leaseOwner: claim.leaseOwner, attempt: claim.attempt },
+            }).catch((error) => {
+              logger.error(
+                { err: error, runId: claim.runId },
+                "scheduled native session resume failed",
+              );
+            }).finally(() => settleUnstartedNativeSessionResume(db, claim));
+            activeRunExecutionPromises.add(execution);
+            void execution.finally(() =>
+              activeRunExecutionPromises.delete(execution),
+            );
+          },
+        });
+      })().catch((error) => {
+        if (!nativeRecoveryDeadlines.has(runId) || nativeRecoveryDeadlines.get(runId) === pending) {
+          scheduleNativeSessionResumeDispatch(runId, new Date(Date.now() + 30_000), mode);
+        }
+        logger.error(
+          { err: error, runId },
+          "failed to dispatch scheduled native session resume",
+        );
+      });
+      activeNativeResumeDispatches.add(dispatchWork);
+      void dispatchWork.finally(() => activeNativeResumeDispatches.delete(dispatchWork));
+    }, delayMs);
+    timer.unref?.();
+    nativeSessionResumeDispatchDueAt.set(timer, Date.now() + delayMs);
+    nativeSessionResumeDispatchTimers.set(runId, timer);
+  }
+
+  const runCompletion = createHeartbeatRunCompletion(db, {
+    getRun,
+    getAgent,
+    resolveNormalizedUsageForSession,
+    clearTaskSessions,
+    upsertTaskSession,
+    mergeRunStopMetadataForAgent,
+    setRunStatusIfRunning,
+    setWakeupStatus,
+    appendRunEvent,
+    classifyAndPersistRunLiveness,
+    completeSkillTestRunForHeartbeatOutcome,
+    refreshContinuationSummaryForRun,
+    findRunIssueComment,
+    findLatestCompletedFinalAgentMessage,
+    parseMaxTurnContinuationPolicy,
+    finalizeIssueCommentPolicy,
+    handleIssueReviewPathDisposition,
+    handleRunLivenessContinuation,
+    handleSuccessfulRunHandoff,
+    updateRuntimeState,
+    scheduleBoundedRetryForRun,
+    scheduleInteractionContinuationInfrastructureRetryIfEligible,
+    timerClaimWasFirstHeartbeat,
+    releaseIssueExecutionAndPromote,
+    finalizeAgentStatus,
+    enqueueWakeup,
+    issuesSvc,
+    recovery,
+    getCurrentUserRedactionOptions,
+    budgetHooks,
+    runLogStore,
+    traceStore,
+    processRunCancellationSettlements,
+    failedProcessRunCancellations,
+    pluginWorkerManager,
+  });
+
+  async function executeRun(
+    runId: string,
+    runOptions: {
+      nativeLeaseOwner?: string;
+      nativeResumeClaim?: { leaseOwner: string; attempt: number };
+      nativeRestartRecovery?: NativeRestartRecoveryClaim;
+      portablePreparationLeaseId?: string;
+      onNativeExecutionLeaseAcquired?: () => Promise<void>;
+    } = {},
+  ) {
+    return withRunExecutionTiming(runId, () => runInOwnStorageScope(() => executeRunAttempt(runId, runOptions)));
+  }
+
+  const { deferRunForProviderLimit } = createProviderLimitWait(db, {
+    setRunStatusIfRunning,
+    setWakeupStatus,
+    appendRunEvent,
+    scheduleBoundedRetryForRun,
+    releaseIssueExecutionAndPromote,
+    finalizeAgentStatus,
+    // A task that names its own environment may run there as a low-trust
+    // review; only workspace preparation decides that, so dispatch checks then.
+    sshAuthentication: async (agent, run) => {
+      const issueId = readNonEmptyString(parseObject(run.contextSnapshot).issueId);
+      const [task] = issueId ? await db.select({ settings: issues.executionWorkspaceSettings }).from(issues)
+        .where(and(eq(issues.companyId, run.companyId), eq(issues.id, issueId))) : [];
+      if (parseIssueExecutionWorkspaceSettings(task?.settings, { includeEnvironmentId: true })?.environmentId) return "undecided";
+      return resolveSshAuthenticationBeforeRouting({
+        agentDefaultEnvironmentId: agent.defaultEnvironmentId, lowTrustIssueEnvironmentId: null,
+        environmentsSvc, instanceSettings,
+      });
+    },
+    // A recorded, unfulfilled /swarm draws on the Antigravity CLI's own quota.
+    providerQuotaScope: async (agent, run) => {
+      const issueId = readNonEmptyString(parseObject(run.contextSnapshot).issueId);
+      return issueId ? antigravitySwarmQuotaScope(db, { companyId: run.companyId, issueId, runId: run.id, agent, context: run.contextSnapshot }) : null;
+    },
+  });
+
+  async function executeRunAttempt(
+    runId: string,
+    runOptions: { nativeLeaseOwner?: string; nativeResumeClaim?: { leaseOwner: string; attempt: number }; nativeRestartRecovery?: NativeRestartRecoveryClaim; portablePreparationLeaseId?: string;
+      onNativeExecutionLeaseAcquired?: () => Promise<void> },
+  ) {
+    const attemptStartedAtMs = Date.now();
+    const timePreparation = createHeartbeatPreparationTiming(runId);
+    let attestedQuestionResponseAtMs: number | null = null;
+    let legacyAdapterEntered = false;
+    let legacyLocalAdapterEntered = false;
+    let legacyPreparationFailedBeforeDispatch = false;
+    let persistUsageCaptureFailure: (() => Promise<void>) | undefined;
+    const initialAttempt = await loadInitialRunAttempt({
+      db,
+      runId,
+      attemptStartedAtMs,
+      nativeLeaseOwner: Boolean(runOptions.nativeLeaseOwner),
+      nativeRestartRecovery: Boolean(runOptions.nativeRestartRecovery),
+      prefetchCache: claimedRunPrefetchCache,
+      getSchedulingSuppression,
+      releaseSuppressedRun: async (suppressedRunId) => {
+        try {
+          await releaseRunClaimedJustBeforeSuppression(suppressedRunId);
+        } catch (err) {
+          logger.error(
+            { err, runId: suppressedRunId },
+            "failed to release run claimed just before task-drain suppression; the run row stays running, and the orphan reaper finalizes it and releases the issue lock on its next cycle",
+          );
+        }
+      },
+      getRun,
+      timeInitialWave: (work) => timePreparation("agent_read", work),
+    });
+    if (initialAttempt.status !== "ready") return;
+    let run = initialAttempt.run;
     if (run.status !== "queued" && run.status !== "running") return;
 
     if (run.status === "queued") {
       const claimed = await claimQueuedRun(run);
       if (!claimed) {
-        // Another worker has already claimed or finalized this run.
+        // claimQueuedRun can also leave the run queued when dependencies are unresolved.
         return;
       }
       run = claimed;
     }
 
-    const agent = await getAgent(run.agentId);
-    if (!agent) {
-      await setRunStatus(runId, "failed", {
-        error: "Agent not found",
-        errorCode: "agent_not_found",
-        finishedAt: new Date(),
-      });
-      await setWakeupStatus(run.wakeupRequestId, "failed", {
-        finishedAt: new Date(),
-        error: "Agent not found",
-      });
-      const failedRun = await getRun(runId);
-      if (failedRun) await releaseIssueExecutionAndPromote(failedRun);
-      return;
+    const admittedRun = run;
+    recordRunHistory(runId, attemptClass(admittedRun, Boolean(runOptions.nativeRestartRecovery || runOptions.nativeResumeClaim)),
+      () => readRunInputClass(db, admittedRun));
+
+    const releaseInstructionCopy = createHeartbeatInstructionCopyRelease(run, instructionCopies, appendRunEvent);
+
+    if (
+      runOptions.nativeLeaseOwner &&
+      run.runtimeMode === "native" &&
+      runOptions.nativeRestartRecovery?.kind !== "reattach_existing_runner" &&
+      runOptions.nativeRestartRecovery?.kind !== "reattach_remote_runner"
+    ) {
+      // A numeric PID or process-group ID is a liveness signal, never an
+      // ownership capability: the OS may have recycled it after the service
+      // restart. A still-active in-memory child handle is also insufficient to
+      // authorize recovery to kill it. Any live or active-looking process
+      // therefore blocks replacement recovery without receiving a signal.
+      const tracked = runningProcesses.get(run.id);
+      const trackedChildIsActive =
+        !!tracked &&
+        tracked.child.exitCode === null &&
+        tracked.child.signalCode === null;
+      const trackedPid = tracked?.child.pid ?? null;
+      const trackedProcessGroupId = tracked?.processGroupId ?? null;
+      const trackedPidAlive = trackedPid ? isProcessAlive(trackedPid) : false;
+      const trackedProcessGroupAlive = trackedProcessGroupId
+        ? isProcessGroupAlive(trackedProcessGroupId)
+        : false;
+      const persistedPidAlive =
+        !!run.processPid && isProcessAlive(run.processPid);
+      const persistedProcessGroupAlive =
+        !!run.processGroupId && isProcessGroupAlive(run.processGroupId);
+      if (
+        trackedChildIsActive ||
+        trackedPidAlive ||
+        trackedProcessGroupAlive ||
+        persistedPidAlive ||
+        persistedProcessGroupAlive
+      ) {
+        await markNativeOwnershipUnverified(run, {
+          reason: "live_process_identifier",
+          processPidAlive: trackedPidAlive || persistedPidAlive,
+          processGroupAlive:
+            trackedProcessGroupAlive || persistedProcessGroupAlive,
+        });
+        throw new Error(NATIVE_OWNERSHIP_UNVERIFIED_ERROR_CODE);
+      }
+      runningProcesses.delete(run.id);
+      if (run.processPid || run.processGroupId || run.processStartedAt) {
+        const cleared = await db.transaction(async tx => {
+          const cleared = await tx
+            .update(heartbeatRuns)
+            .set({
+              processPid: null,
+              processGroupId: null,
+              processStartedAt: null,
+              updatedAt: new Date(),
+            })
+            .where(
+              and(
+                eq(heartbeatRuns.id, run.id),
+                eq(heartbeatRuns.runtimeMode, "native"),
+                run.processPid === null
+                  ? isNull(heartbeatRuns.processPid)
+                  : eq(heartbeatRuns.processPid, run.processPid),
+                run.processGroupId === null
+                  ? isNull(heartbeatRuns.processGroupId)
+                  : eq(heartbeatRuns.processGroupId, run.processGroupId),
+                run.processStartedAt === null
+                  ? isNull(heartbeatRuns.processStartedAt)
+                  : eq(heartbeatRuns.processStartedAt, run.processStartedAt),
+              ),
+            )
+            .returning()
+            .then((rows) => rows[0] ?? null);
+          if (cleared) await recordNativeLocalProcessStopInTransaction(tx as unknown as Db, run);
+          return cleared;
+        });
+        if (!cleared) {
+          const current = await getRun(run.id);
+          if (current) {
+            await markNativeOwnershipUnverified(current, {
+              reason: "live_process_identifier",
+            });
+          }
+          throw new Error(NATIVE_OWNERSHIP_UNVERIFIED_ERROR_CODE);
+        }
+        run = cleared;
+      }
+    }
+    // A failed session close (this run's own, or a finished predecessor's) may
+    // still hold this process's cleanup gate for the task. When its runner and
+    // providers are proven stopped, retire it so admission is not refused.
+    const cleanupGateIssueId = run.nativeIssueId ?? (typeof run.contextSnapshot?.issueId === "string" ? run.contextSnapshot.issueId : null);
+    if (cleanupGateIssueId) {
+      const { retireStoppedSessionCleanupGates } = await import("./native-runtime/native-session-executor.js");
+      await retireStoppedSessionCleanupGates(db, { companyId: run.companyId, issueId: cleanupGateIssueId,
+        ...(run.runtimeMode === "native" ? { run } : {}) });
     }
 
-    const runtime = await ensureRuntimeState(agent);
-    const context = parseObject(run.contextSnapshot);
-    const taskKey = deriveTaskKey(context, null);
-    const sessionCodec = getAdapterSessionCodec(agent.adapterType);
-    const issueId = readNonEmptyString(context.issueId);
-    const issueAssigneeConfig = issueId
-      ? await db
-          .select({
-            projectId: issues.projectId,
-            assigneeAgentId: issues.assigneeAgentId,
-            assigneeAdapterOverrides: issues.assigneeAdapterOverrides,
-            executionWorkspaceSettings: issues.executionWorkspaceSettings,
-          })
-          .from(issues)
-          .where(and(eq(issues.id, issueId), eq(issues.companyId, agent.companyId)))
-          .then((rows) => rows[0] ?? null)
-      : null;
-    const issueAssigneeOverrides =
-      issueAssigneeConfig && issueAssigneeConfig.assigneeAgentId === agent.id
-        ? parseIssueAssigneeAdapterOverrides(
-            issueAssigneeConfig.assigneeAdapterOverrides,
-          )
-        : null;
-    const issueExecutionWorkspaceSettings = parseIssueExecutionWorkspaceSettings(
-      issueAssigneeConfig?.executionWorkspaceSettings,
-    );
-    const contextProjectId = readNonEmptyString(context.projectId);
-    const executionProjectId = issueAssigneeConfig?.projectId ?? contextProjectId;
-    const projectExecutionWorkspacePolicy = executionProjectId
-      ? await db
-          .select({ executionWorkspacePolicy: projects.executionWorkspacePolicy })
-          .from(projects)
-          .where(and(eq(projects.id, executionProjectId), eq(projects.companyId, agent.companyId)))
-          .then((rows) => parseProjectExecutionWorkspacePolicy(rows[0]?.executionWorkspacePolicy))
-      : null;
-    const taskSession = taskKey
-      ? await getTaskSession(agent.companyId, agent.id, agent.adapterType, taskKey)
-      : null;
-    const resetTaskSession = shouldResetTaskSessionForWake(context);
-    const sessionResetReason = describeSessionResetReason(context);
-    const taskSessionForRun = resetTaskSession ? null : taskSession;
-    const previousSessionParams = normalizeSessionParams(
-      sessionCodec.deserialize(taskSessionForRun?.sessionParamsJson ?? null),
-    );
-    const config = parseObject(agent.adapterConfig);
-    const executionWorkspaceMode = resolveExecutionWorkspaceMode({
-      projectPolicy: projectExecutionWorkspacePolicy,
-      issueSettings: issueExecutionWorkspaceSettings,
-      legacyUseProjectWorkspace: issueAssigneeOverrides?.useProjectWorkspace ?? null,
-    });
-    const resolvedWorkspace = await resolveWorkspaceForRun(
-      agent,
-      context,
-      previousSessionParams,
-      { useProjectWorkspace: executionWorkspaceMode !== "agent_default" },
-    );
-    const workspaceManagedConfig = buildExecutionWorkspaceAdapterConfig({
-      agentConfig: config,
-      projectPolicy: projectExecutionWorkspacePolicy,
-      issueSettings: issueExecutionWorkspaceSettings,
-      mode: executionWorkspaceMode,
-      legacyUseProjectWorkspace: issueAssigneeOverrides?.useProjectWorkspace ?? null,
-    });
-    const mergedConfig = issueAssigneeOverrides?.adapterConfig
-      ? { ...workspaceManagedConfig, ...issueAssigneeOverrides.adapterConfig }
-      : workspaceManagedConfig;
-    const { config: resolvedConfig, secretKeys } = await secretsSvc.resolveAdapterConfigForRuntime(
-      agent.companyId,
-      mergedConfig,
-    );
-    const issueRef = issueId
-      ? await db
-          .select({
-            id: issues.id,
-            identifier: issues.identifier,
-            title: issues.title,
-          })
-          .from(issues)
-          .where(and(eq(issues.id, issueId), eq(issues.companyId, agent.companyId)))
-          .then((rows) => rows[0] ?? null)
-      : null;
-    const executionWorkspace = await realizeExecutionWorkspace({
-      base: {
-        baseCwd: resolvedWorkspace.cwd,
-        source: resolvedWorkspace.source,
-        projectId: resolvedWorkspace.projectId,
-        workspaceId: resolvedWorkspace.workspaceId,
-        repoUrl: resolvedWorkspace.repoUrl,
-        repoRef: resolvedWorkspace.repoRef,
-      },
-      config: resolvedConfig,
-      issue: issueRef,
-      agent: {
-        id: agent.id,
-        name: agent.name,
-        companyId: agent.companyId,
-      },
-    });
-    const runtimeSessionResolution = resolveRuntimeSessionParamsForWorkspace({
-      agentId: agent.id,
-      previousSessionParams,
-      resolvedWorkspace: {
-        ...resolvedWorkspace,
-        cwd: executionWorkspace.cwd,
-      },
-    });
-    const runtimeSessionParams = runtimeSessionResolution.sessionParams;
-    const runtimeWorkspaceWarnings = [
-      ...resolvedWorkspace.warnings,
-      ...executionWorkspace.warnings,
-      ...(runtimeSessionResolution.warning ? [runtimeSessionResolution.warning] : []),
-      ...(resetTaskSession && sessionResetReason
-        ? [
-            taskKey
-              ? `Skipping saved session resume for task "${taskKey}" because ${sessionResetReason}.`
-              : `Skipping saved session resume because ${sessionResetReason}.`,
-          ]
-        : []),
-    ];
-    context.paperclipWorkspace = {
-      cwd: executionWorkspace.cwd,
-      source: executionWorkspace.source,
-      mode: executionWorkspaceMode,
-      strategy: executionWorkspace.strategy,
-      projectId: executionWorkspace.projectId,
-      workspaceId: executionWorkspace.workspaceId,
-      repoUrl: executionWorkspace.repoUrl,
-      repoRef: executionWorkspace.repoRef,
-      branchName: executionWorkspace.branchName,
-      worktreePath: executionWorkspace.worktreePath,
-    };
-    context.paperclipWorkspaces = resolvedWorkspace.workspaceHints;
-    const runtimeServiceIntents = (() => {
-      const runtimeConfig = parseObject(resolvedConfig.workspaceRuntime);
-      return Array.isArray(runtimeConfig.services)
-        ? runtimeConfig.services.filter(
-            (value): value is Record<string, unknown> => typeof value === "object" && value !== null,
-          )
-        : [];
-    })();
-    if (runtimeServiceIntents.length > 0) {
-      context.paperclipRuntimeServiceIntents = runtimeServiceIntents;
-    } else {
-      delete context.paperclipRuntimeServiceIntents;
-    }
-    if (executionWorkspace.projectId && !readNonEmptyString(context.projectId)) {
-      context.projectId = executionWorkspace.projectId;
-    }
-    const runtimeSessionFallback = taskKey || resetTaskSession ? null : runtime.sessionId;
-    const previousSessionDisplayId = truncateDisplayId(
-      taskSessionForRun?.sessionDisplayId ??
-        (sessionCodec.getDisplayId ? sessionCodec.getDisplayId(runtimeSessionParams) : null) ??
-        readNonEmptyString(runtimeSessionParams?.sessionId) ??
-        runtimeSessionFallback,
-    );
-    const runtimeForAdapter = {
-      sessionId: readNonEmptyString(runtimeSessionParams?.sessionId) ?? runtimeSessionFallback,
-      sessionParams: runtimeSessionParams,
-      sessionDisplayId: previousSessionDisplayId,
-      taskKey,
-    };
-
-    let seq = 1;
-    let handle: RunLogHandle | null = null;
-    let stdoutExcerpt = "";
-    let stderrExcerpt = "";
+    if (run.runtimeMode === "legacy" && run.controllerBootId &&
+        run.controllerBootId !== legacyControllerBootId) return;
+    activeRunExecutions.add(run.id);
     try {
-      const startedAt = run.startedAt ?? new Date();
-      const runningWithSession = await db
-        .update(heartbeatRuns)
-        .set({
-          startedAt,
-          sessionIdBefore: runtimeForAdapter.sessionDisplayId ?? runtimeForAdapter.sessionId,
+      beginRunStartupStages({ id: run.id, companyId: run.companyId, agentId: run.agentId,
+        issueId: run.issueId ?? (typeof run.contextSnapshot?.issueId === "string" ? run.contextSnapshot.issueId : null) });
+    } catch (error) { logger.warn({ runId: run.id, error }, "Could not start run startup status"); }
+    const executionControl = createAdapterExecutionControl();
+    const unregisterPreparationAbort = registerPreparationAbortController(run.id, executionControl.controller);
+    endStorageOutageWaitOn(executionControl.controller.signal);
+    reportStorageOutageWaitsTo(createStorageWaitNotice({ run, appendRunEvent }));
+    // This coarse scope also covers host finalization after the adapter returns.
+    // Nested scopes refine the label without making any termination claim.
+    executionControl.phases.enter("host_execution");
+    const executionPhaseContext = { onExecutionPhase: executionControl.phases.enter };
+    const controllerLease = watchLegacyControllerLease(db, run, executionControl.controller);
+    let runScratch: HeartbeatRunScratch | null = null;
+    let githubLauncherLocation:
+      Parameters<typeof cleanupGitHubOperationLaunchers>[0] | null = null;
+    let nativeSessionResumeScheduled = false;
+    let restartClaimLapsed = false;
+    // The executor detached for "the next controller" because its own lease
+    // lapsed (for example after a stall), with no shutdown or hot-restart
+    // handoff. The next controller is this process: recover the run here once
+    // the executor has exited. A shutdown detach leaves it to the next server.
+    let detachedWithoutHandoff = false;
+    const shutdownHandedOff = watchShutdownHandoff(run.id);
+    let nativeOwnershipHeld = false;
+    let nativeStartupCleanupScheduled = false;
+    let nativeStartupCleanupError: NativeStartupCleanupPendingError | undefined;
+    const requestStartupCleanup = async (error: NativeStartupCleanupPendingError) => {
+      nativeStartupCleanupError = error;
+      try {
+        nativeStartupCleanupScheduled = await requestNativeStartupCleanup(db, { companyId: run.companyId, agentId: run.agentId, runId: run.id,
+          contextId: error.contextId, deadlineAtMs: error.deadlineAtMs, leaseOwner: error.leaseOwner,
+          leaseId: error.leaseId, requiresPreparationStop: error.requiresPreparationStop });
+      } catch (writeError) {
+        scheduleNativeSessionResumeDispatch(run.id, new Date(Date.now() + 30_000), "restart");
+        throw writeError;
+      }
+    };
+    let instructionWorkingCopy: ReturnType<typeof createHeartbeatInstructionWorkingCopy> | null = null;
+    let nativeDispatchStarted = false;
+    // Set once the dispatch gate enters the adapter or native executor. Unlike
+    // nativeDispatchStarted it also covers a gate that fails after entering.
+    let dispatchGateEntered = false;
+    const nativeDispatchMayHaveStarted = () => nativeDispatchStarted || dispatchGateEntered || nativeOwnershipHeld
+      || Boolean(runOptions.nativeRestartRecovery || runOptions.nativeLeaseOwner);
+    const preparationHandedOff = () => shutdownHandedOff() && !legacyAdapterEntered && !nativeDispatchStarted;
+    const leaveToNextController = async (error: unknown) => {
+      if (!preparationHandedOff()) return false;
+      nativeSessionResumeScheduled = true;
+      const reason = error instanceof Error ? error.message : String(error);
+      const errorCode = /^[a-z][a-z0-9_]{0,80}$/.test(reason) ? reason : null;
+      logger.info({ runId: run.id, err: reason }, "run preparation stopped after a graceful shutdown handed the run to the next controller");
+      await appendRunEvent(run, {
+        eventType: "lifecycle",
+        stream: "system",
+        level: "info",
+        message: "Run preparation stopped; a graceful shutdown handed the run to the next controller",
+        payload: { disposition: "left_to_next_controller", errorCode, processPid: process.pid },
+      }).catch(() => undefined);
+      return true;
+    };
+    let nativeWorkspaceFinalizeScheduled = false;
+    let taskSessionPublication: NativeTaskSessionPublicationContext | undefined;
+    let nativeWorkspaceSync: Awaited<
+      ReturnType<typeof prepareNativeWorkspaceSync>
+    > = null;
+    let requiredWorkspaceRestoreEvidence: Record<string, unknown> | null = null;
+    let providerResourceDispositionForRun:
+      ProviderResourceDisposition | undefined;
+    const preserveNativeWorkspaceOnFailure = async () => {
+      const failureRun = await getRun(run.id);
+      if (failureRun?.runtimeMode === "native"
+        && (parseObject(failureRun.runnerProfileJson?.nativeWorkspaceSync).state === "prepared"
+          || parseObject(failureRun.runnerProfileJson?.remoteWorkspace).state === "prepared")) {
+        if (!nativeRunHasNoWorkspaceAccess(failureRun)) providerResourceDispositionForRun = "stop_and_retain";
+        try {
+          await preserveNativeFailedWorkspace(db, failureRun, {
+            allowPreterminal: true,
+            restartRecovery: runOptions.nativeRestartRecovery,
+            resumeClaim: runOptions.nativeResumeClaim,
+          });
+        } catch (recoveryError) {
+          const busy = recoveryError instanceof NativeWorkspaceFinalizationBusyError;
+          if (busy || runOptions.nativeResumeClaim) nativeOwnershipHeld = true;
+          if (!busy) logger.error({ err: recoveryError, runId: run.id }, "failed to record retained native workspace recovery");
+        }
+      }
+      return !nativeOwnershipHeld;
+    };
+    let nativeLifecycleTelemetryForRun:
+      | {
+          provider: string;
+          harness: string;
+          lifecycleMode: "per_turn" | "warm";
+          sandboxResource:
+            "keep_running" | "stop_and_reuse" | "destroy_after_turn";
+        }
+      | undefined;
+    let managedAiRuntime: Awaited<ReturnType<typeof prepareManagedAiRuntime>> | undefined;
+    let cloudTrialRuntimeCleanup: (() => Promise<void>) | undefined;
+    let earlyWarmFingerprintPrefetch: WarmTurnEarlyFingerprintPrefetch | null = null;
+    let providerTraceCapture: Awaited<
+      ReturnType<typeof traceStore.prepare>
+    > | null = null;
+    let providerTraceFinalized = false;
+    let readFailureReportSecrets: () => string[] = () => [];
+    let identityRedactor = createAgentIdentityRedactor();
+
+    try {
+      const dispatchIssueId = readNonEmptyString(parseObject(run.contextSnapshot).issueId);
+      const resumingAdmittedConversationTurn = !!runOptions.nativeLeaseOwner
+        && typeof run.contextSnapshot?.conversationSessionGeneration === "number";
+      const [loadedAgent, conversationIdentity] = await Promise.all([
+        initialAttempt.prefetchedAgent
+          ? Promise.resolve(initialAttempt.prefetchedAgent)
+          : timePreparation("agent_read", () => getAgent(run.agentId)),
+        initialAttempt.conversationIdentity !== undefined
+          ? Promise.resolve(initialAttempt.conversationIdentity)
+          : dispatchIssueId && !resumingAdmittedConversationTurn
+            ? readIssueConversationIdentity(db, run.companyId, dispatchIssueId)
+            : Promise.resolve(null),
+      ]);
+      if (!loadedAgent) {
+        await setRunStatus(runId, "failed", {
+          error: "Agent not found",
+          errorCode: "agent_not_found",
+          finishedAt: new Date(),
+        });
+        await setWakeupStatus(run.wakeupRequestId, "failed", {
+          finishedAt: new Date(),
+          error: "Agent not found",
+        });
+        const failedRun = await getRun(runId);
+        if (failedRun) await releaseIssueExecutionAndPromote(failedRun);
+        return;
+      }
+      let agent = loadedAgent;
+
+      // The claimed adapter identity is immutable recovery evidence. Do not
+      // execute a newly selected adapter under a previous adapter's claim.
+      const selectedAdapter = claimedAdapterType(run);
+      if (selectedAdapter && selectedAdapter !== agent.adapterType) {
+        throw new Error("Agent adapter changed during startup; start a new turn with the updated agent.");
+      }
+
+      if (await deferRunForProviderLimit(run, agent, {
+        resumingAdmittedRun: !!runOptions.nativeLeaseOwner,
+        conversation: isConversation(conversationIdentity),
+      })) return;
+      if (needsChatCompletionPreparation(run)) {
+        run = await timePreparation("chat_completion", () => prepareChatCompletionTurn(db, run));
+      }
+      if (chatCompletionAlreadyReported(run)) {
+        // An earlier reply in this conversation already reported each completion.
+        await setRunStatus(run.id, "succeeded", { finishedAt: new Date(), resultJson: { chatCompletionAlreadyReported: true }, issueCommentStatus: "not_applicable" });
+        await setWakeupStatus(run.wakeupRequestId, "completed", { finishedAt: new Date() });
+        await releaseIssueExecutionAndPromote((await getRun(run.id))!, { suppressImmediateRecovery: true });
+        await finalizeAgentStatus(agent.id, "succeeded");
+        return;
+      }
+      const skipNonConversationPrepare = conversationIdentity !== null && !isConversation(conversationIdentity);
+      const preparedConversation = skipNonConversationPrepare
+        ? { context: { ...(run.contextSnapshot ?? {}) }, reset: false, conversation: false }
+        : await timePreparation("conversation", () => prepareConversationTurn(db, run));
+      run = { ...run, contextSnapshot: preparedConversation.context };
+      if (preparedConversation.reset) {
+        const contextSnapshot = { ...preparedConversation.context, conversationReset: true };
+        await setRunStatus(run.id, "succeeded", { finishedAt: new Date(), contextSnapshot, resultJson: { conversationReset: true }, issueCommentStatus: "not_applicable" });
+        await setWakeupStatus(run.wakeupRequestId, "completed", { finishedAt: new Date() });
+        const resetRun = (await getRun(run.id))!;
+        await settleConversationTurn(db, resetRun);
+        await appendRunEvent(resetRun, { eventType: "lifecycle", stream: "system", level: "info", message: "New conversation session" });
+        await releaseIssueExecutionAndPromote(resetRun, { suppressImmediateRecovery: true });
+        await finalizeAgentStatus(agent.id, "succeeded");
+        return;
+      }
+      const context = parseObject(run.contextSnapshot);
+      const hasChatFailedRunRetryKey = Object.hasOwn(context, "chatFailedRunRetry");
+      const providerTraceRequested =
+        parseObject(context.debug).providerTrace === "raw";
+      const taskKey = deriveTaskKeyWithHeartbeatFallback(context, null);
+      const sessionCodec = getAdapterSessionCodec(agent.adapterType);
+      const issueId = readNonEmptyString(context.issueId);
+      const runWorkspaceAndContextWave = () =>
+        settleWorkspaceAndContextWave({
+          loadWorkspaceSelection: () =>
+            timePreparation("workspace_selection", async () => {
+              const { readiness, selectionChanged } = await runTaskWorkspaceSelectionAtAdmission({
+                db,
+                companyId: agent.companyId,
+                issueId,
+                processLossRetryCount: run.processLossRetryCount,
+                canApplyWorkspaceSelection: Boolean(
+                  issueId &&
+                  canApplyTaskWorkspaceSelectionAtAdmission({
+                    admittedInput: parseObject(run.runnerProfileJson).nativeExecutionInput,
+                    restarting: Boolean(runOptions.nativeRestartRecovery),
+                    hasLeaseOwner: Boolean(runOptions.nativeLeaseOwner),
+                    nativeReview: Boolean(readNativeReviewAssignmentContext(context)),
+                  }),
+                ),
+                readReadiness: () => readFreshWorkspaceReadiness(db, run),
+                applyPendingSelection: () =>
+                  executionWorkspacesSvc.applyPendingTaskWorkspaceSelection({
+                    companyId: agent.companyId,
+                    issueId: issueId!,
+                    runId: run.id,
+                    actor: { type: "agent", agentId: agent.id, companyId: agent.companyId, source: "agent_key" },
+                  }),
+                releaseAncestorBinding: () =>
+                  executionWorkspacesSvc.releaseAncestorWorkspaceBindingAtAdmission({
+                    companyId: agent.companyId,
+                    issueId: issueId!,
+                    runId: run.id,
+                  }),
+                reconcileStaleProjectWorkspace: () =>
+                  executionWorkspacesSvc.reconcileStaleProjectWorkspaceAtAdmission({
+                    companyId: agent.companyId,
+                    issueId: issueId!,
+                    runId: run.id,
+                  }),
+              });
+              if (selectionChanged) {
+                delete context.resumeSessionParams;
+                delete context.resumeSessionDisplayId;
+                context.workspaceSelectionChanged = true;
+              }
+              return readiness;
+            }),
+          loadIssueContext: () =>
+            issueId
+              ? timePreparation("issue_context", () => getIssueExecutionContext(agent.companyId, issueId))
+              : Promise.resolve(null),
+          loadDependencyReadiness: () =>
+            issueId
+              ? timePreparation("dependency_readiness", () => issuesSvc
+                  .listDependencyReadiness(agent.companyId, [issueId])
+                  .then((rows) => rows.get(issueId) ?? null))
+              : Promise.resolve(null),
+          loadExperimentalSettings: () =>
+            timePreparation("instance_settings", () => instanceSettings.getExperimental()),
+          loadTaskSession: () =>
+            taskKey
+              ? getTaskSession(agent.companyId, agent.id, agent.adapterType, taskKey)
+              : Promise.resolve(null),
+          shouldRefetchIssueContext: () => Boolean(issueId && context.workspaceSelectionChanged === true),
+        });
+      const canOverlapRuntimeAndWorkspaceWave =
+        !hasChatFailedRunRetryKey &&
+        initialAttempt.wakeupActionIsFailedRunRetry === false &&
+        !providerTraceRequested;
+      let runtime: Awaited<ReturnType<typeof ensureRuntimeState>>;
+      let wakeupActionIsFailedRunRetry: boolean;
+      let prefetchedWorkspaceWave: Awaited<ReturnType<typeof runWorkspaceAndContextWave>> | undefined;
+      if (canOverlapRuntimeAndWorkspaceWave) {
+        delete context[PAPERCLIP_EXTERNAL_CHAT_EXECUTION_BOUND_KEY];
+        delete context[EXTERNAL_CHAT_QUESTION_RESPONSE_KEY];
+        const [runtimeResult, workspaceWaveResult] = await Promise.allSettled([
+          (async () => {
+            const loadedRuntime = await timePreparation("runtime_state", () => ensureRuntimeState(agent));
+            if (loadedRuntime.sessionId && await runContentDeleted(db, agent.companyId, loadedRuntime.lastRunId)) {
+              loadedRuntime.sessionId = null;
+            }
+            return loadedRuntime;
+          })(),
+          runWorkspaceAndContextWave(),
+        ]);
+        if (runtimeResult.status === "rejected") throw runtimeResult.reason;
+        if (workspaceWaveResult.status === "rejected") throw workspaceWaveResult.reason;
+        runtime = runtimeResult.value;
+        wakeupActionIsFailedRunRetry = false;
+        prefetchedWorkspaceWave = workspaceWaveResult.value;
+      } else {
+        const [loadedRuntime, loadedWakeupActionIsFailedRunRetry] = await Promise.all([
+          timePreparation("runtime_state", () => ensureRuntimeState(agent)),
+          initialAttempt.wakeupActionIsFailedRunRetry !== undefined && !hasChatFailedRunRetryKey
+            ? Promise.resolve(initialAttempt.wakeupActionIsFailedRunRetry)
+            : !hasChatFailedRunRetryKey
+              ? readWakeupActionIsFailedRunRetry(db, run.wakeupRequestId)
+              : Promise.resolve(false),
+        ]);
+        runtime = loadedRuntime;
+        wakeupActionIsFailedRunRetry = loadedWakeupActionIsFailedRunRetry;
+        if (runtime.sessionId && await runContentDeleted(db, agent.companyId, runtime.lastRunId)) runtime.sessionId = null;
+      }
+      const needsFailedChatRetryAuthorization =
+        hasChatFailedRunRetryKey || wakeupActionIsFailedRunRetry;
+      // Workspace recovery can restart the failed run's sandbox to save its
+      // files while this replay prepares. Wait for that stop to settle; the
+      // retry authority still decides each attempt.
+      const authorizeFailedChatRetryExecution = (stage?: "dispatching") => {
+        if (!needsFailedChatRetryAuthorization) {
+          if (stage === "dispatching") {
+            return (async () => {
+              executionControl.controller.signal.throwIfAborted();
+              await controllerLease.assertOwned(stage);
+              return false;
+            })();
+          }
+          return Promise.resolve(false);
+        }
+        return awaitFailedChatRetrySourceStop(db, {
+          companyId: run.companyId,
+          sourceRunId: hasChatFailedRunRetryKey ? readNonEmptyString(context.retryOfRunId) : null,
+          signal: executionControl.controller.signal,
+          onWait: () => appendRunEvent(run, { eventType: "lifecycle", stream: "system", level: "info",
+            message: "Waiting for the failed run's sandbox to stop before repeating the chat request" }),
+        }, () => retryChatControlAdmission(async () => {
+          executionControl.controller.signal.throwIfAborted();
+          await controllerLease.assertOwned(stage);
+          return db.transaction((tx) =>
+            authorizeFailedChatRunRetryWake(db, tx as unknown as Db, {
+              phase: "execution",
+              wakeupRequestId: run.wakeupRequestId,
+              companyId: run.companyId,
+              agentId: run.agentId,
+              issueId: readNonEmptyString(context.issueId),
+              runId: run.id,
+              contextSnapshot: context,
+            }));
+        }));
+      };
+      const isFailedChatRunRetry = await timePreparation("chat_retry_admission", () =>
+        authorizeFailedChatRetryExecution(),
+      );
+      // Never adopt a chat-execution attestation supplied in a wake payload.
+      // Reviewed chat turns rebuild it from the current durable owner below.
+      delete context[PAPERCLIP_EXTERNAL_CHAT_EXECUTION_BOUND_KEY];
+      delete context[EXTERNAL_CHAT_QUESTION_RESPONSE_KEY];
+      if (providerTraceRequested) {
+        if (context.providerTraceRequestSource === "agent_debug_setting") {
+          try {
+            await logActivity(db, {
+              companyId: run.companyId,
+              actorType: "system",
+              actorId: "system",
+              agentId: run.agentId,
+              runId: run.id,
+              action: "provider_trace.capture_requested",
+              entityType: "heartbeat_run",
+              entityId: run.id,
+              details: {
+                mode: "raw",
+                source: "agent_debug_setting",
+                retentionHours: 24,
+                maxBytes: 64 * 1024 * 1024,
+              },
+            });
+          } catch (error) {
+            logger.warn(
+              { error, runId: run.id },
+              "provider trace capture audit could not be recorded",
+            );
+          }
+        }
+        try {
+          providerTraceCapture = await traceStore.prepare({
+            assertWriterAuthority: createRunLogWriterAuthority(db, run, runOptions.nativeLeaseOwner),
+            runId: run.id,
+            companyId: run.companyId,
+            provider:
+              readNonEmptyString(parseObject(agent.adapterConfig).provider) ??
+              agent.adapterType,
+            requestedBy:
+              readNonEmptyString(context.providerTraceRequestedBy) ??
+              "local-admin",
+          });
+        } catch (error) {
+          logger.warn(
+            { error, runId: run.id },
+            "provider trace sidecar could not be prepared",
+          );
+        }
+      }
+      let { freshWorkspace, issueContext, issueDependencyReadiness, experimentalInstanceSettings, taskSession } =
+        prefetchedWorkspaceWave ?? await runWorkspaceAndContextWave();
+      // A verified human answer on a task with open blockers is a bounded turn
+      // without checkout. A blocked task keeps that turn even if its last
+      // blocker finished during preparation. An active task (for example one
+      // waiting in review) checks out normally once its blockers are resolved;
+      // while they are open, checkout would refuse the answer with a 422.
+      const dependencyResponse = issueId && (issueContext?.status === "blocked"
+          || issueDependencyReadiness?.isDependencyReady === false)
+        && context.dependencyBlockedInteraction === true
+        && await isVerifiedDependencyInteractionResponse(db, { companyId: agent.companyId,
+          issueId, agentId: agent.id, context });
+      if (
+        issueId &&
+        issueContext &&
+        !dependencyResponse &&
+        isResolvedInteractionContinuationWakeContext(context)
+      ) {
+        let checkedOutIssue: Awaited<ReturnType<typeof issuesSvc.checkout>> | null = null;
+        try {
+          // Claim the issue under the same active-status predicate used by the
+          // queued-run staleness gate. This is the final atomic guard before
+          // dispatch: an operator parking the issue after claim but before this
+          // checkout must not be overwritten by the continuation. A todo task
+          // that has never started has nothing parked, so it may start here.
+          const issueStatus = issueContext.status;
+          checkedOutIssue = await timePreparation("issue_checkout", async () => {
+            const startsUnstartedTask = issueStatus === "todo" &&
+              await isUnstartedTaskQuestionAnswer(db, { companyId: agent.companyId, issueId, interactionId: context.interactionId });
+            const blockedState = issueStatus === "blocked"
+              ? await agentBlockingQuestionState(db, { companyId: agent.companyId, issueId, agentId: agent.id, context })
+              : null;
+            return issuesSvc.checkout(
+              issueId,
+              agent.id,
+              [...resolvedInteractionCheckoutExpectedStatuses(), ...(startsUnstartedTask ? ["todo"] : []),
+                ...(blockedState ? ["blocked"] : [])],
+              run.id,
+              blockedState
+                ? { blockedState, companyId: agent.companyId, includeLabels: false }
+                : { companyId: agent.companyId, includeLabels: false },
+            );
+          });
+          context[PAPERCLIP_HARNESS_CHECKOUT_KEY] = true;
+        } catch (error) {
+          if (!isCheckoutConflictError(error)) throw error;
+          const staleness = await runDispatch.cancelStaleQueuedRun({
+            runId: run.id,
+            companyId: run.companyId,
+            expectedStatus: "running",
+          });
+          if (staleness.outcome === "cancelled") {
+            applyRunDispatchPostCommitEffects(staleness.postCommitEffects);
+            return;
+          }
+          throw error;
+        }
+        issueContext = checkedOutIssue
+          ? mergeCheckedOutIssueIntoExecutionContext(issueContext, checkedOutIssue)
+          : await timePreparation("issue_context", () => getIssueExecutionContext(agent.companyId, issueId));
+      }
+      const providerApiPlacement = resolveProviderApiPlacement({ run, agent });
+      const externalProvider = heartbeatExternalProvider({ run, agent }) ?? providerApiPlacement?.provider;
+      const contextProjectId = readNonEmptyString(context.projectId);
+      const loadProjectContext = async (projectId: string | null | undefined) => projectId
+        ? await timePreparation("project_context", () => db
+            .select({
+              id: projects.id,
+              executionWorkspacePolicy: projects.executionWorkspacePolicy,
+              hasWorkspace: exists(
+                db.select({ id: projectWorkspaces.id })
+                  .from(projectWorkspaces)
+                  .where(and(
+                    eq(projectWorkspaces.projectId, projects.id),
+                    eq(projectWorkspaces.companyId, agent.companyId),
+                    sql`(nullif(btrim(${projectWorkspaces.cwd}), '') is not null
+                      or nullif(btrim(${projectWorkspaces.repoUrl}), '') is not null)`,
+                  )),
+              ).mapWith(Boolean),
+              hasGitSource: exists(db.select({ id: projectWorkspaces.id }).from(projectWorkspaces)
+                .where(and(eq(projectWorkspaces.projectId, projects.id), eq(projectWorkspaces.companyId, agent.companyId),
+                  sql`nullif(btrim(${projectWorkspaces.repoUrl}), '') is not null`))).mapWith(Boolean),
+              env: projects.env,
+              updatedAt: projects.updatedAt,
+            })
+            .from(projects)
+            .where(
+              and(
+                eq(projects.id, projectId),
+                eq(projects.companyId, agent.companyId),
+              ),
+            )
+            .then((rows) => rows[0] ?? null))
+        : null;
+      const savedRouterInput = parseObject(parseObject(run.runnerProfileJson).nativeExecutionInput);
+      const routerHasPersistedInput = Object.keys(savedRouterInput).length > 0;
+      const readPostCheckoutWorkspaceScope = (scope: {
+        taskProjectId: string | null;
+        executionWorkspaceId: string | null | undefined;
+        projectWorkspaceId: string | null | undefined;
+      }) =>
+        loadPostCheckoutWorkspaceReads({
+          db,
+          companyId: agent.companyId,
+          issueId,
+          externalProvider,
+          scope,
+          timeWorkspaceContext: (work) => timePreparation("workspace_context", work),
+          getStoredExecutionWorkspace: (companyId, id) => executionWorkspacesSvc.getStoredById(companyId, id),
+          loadProjectContext,
+        });
+      let checkoutOverlappedPrefetch: ReturnType<typeof startReadOnlyPostCheckoutPrefetch<
+        Awaited<ReturnType<typeof getRoutineEnvForExecutionIssue>>,
+        Awaited<ReturnType<typeof readPostCheckoutWorkspaceScope>>,
+        Awaited<ReturnType<typeof resolveSshAuthenticationBeforeRouting>>
+      >> | null = null;
+      // Overlap read-only warm-turn fingerprint validation + local skill-bundle
+      // stat checks with `issue_checkout` -> `run_identity` -> `task_context`.
+      // Zero DB work when no fresh candidate exists or when the effective
+      // environment is inherited (not yet known before `selectHeartbeatEnvironment`);
+      // consumers verify exact key/environment match and fall back fail-closed.
+      if (issueId && issueContext && issueContext.workMode !== "skill_test") {
+        const earlyTaskEnvId =
+          parseIssueExecutionWorkspaceSettings(issueContext.executionWorkspaceSettings, {
+            includeEnvironmentId: true,
+          })?.environmentId ?? null;
+        const earlySelectedEnvironmentId = earlyTaskEnvId ?? agent.defaultEnvironmentId ?? null;
+        if (earlySelectedEnvironmentId !== null) {
+          const earlyDerivedCommentId = deriveCommentId(context);
+          const earlyWakeCommentIds = [
+            ...new Set([
+              ...extractWakeCommentIds(context),
+              ...(earlyDerivedCommentId ? [earlyDerivedCommentId] : []),
+            ]),
+          ];
+          earlyWarmFingerprintPrefetch = defaultWarmTurnPrepareCache.startEarlyFingerprintPrefetch(db, {
+            key: { companyId: agent.companyId, agentId: agent.id, issueId },
+            selectedEnvironmentId: earlySelectedEnvironmentId,
+            wakeCommentIds: earlyWakeCommentIds,
+          });
+        }
+      }
+      if (
+        issueId &&
+        issueContext &&
+        !isResolvedInteractionContinuationWakeContext(context) &&
+        shouldAutoCheckoutIssueForWake({
           contextSnapshot: context,
-          updatedAt: new Date(),
+          issueStatus: issueContext.status,
+          issueAssigneeAgentId: issueContext.assigneeAgentId,
+          issueExecutionState: issueContext.executionState,
+          isDependencyReady:
+            issueDependencyReadiness?.isDependencyReady ?? true,
+          agentId: agent.id,
         })
-        .where(eq(heartbeatRuns.id, run.id))
-        .returning()
-        .then((rows) => rows[0] ?? null);
-      if (runningWithSession) run = runningWithSession;
+      ) {
+        const prefetchScope = {
+          taskProjectId: issueContext.projectId,
+          executionWorkspaceId: issueContext.executionWorkspaceId,
+          projectWorkspaceId: issueContext.projectWorkspaceId,
+          taskEnvironmentId:
+            parseIssueExecutionWorkspaceSettings(issueContext.executionWorkspaceSettings, {
+              includeEnvironmentId: true,
+            })?.environmentId ?? null,
+        };
+        const sourceIssueForPrefetch = issueContext;
+        checkoutOverlappedPrefetch = startReadOnlyPostCheckoutPrefetch({
+          scope: prefetchScope,
+          loadRoutineEnv: () =>
+            timePreparation("routine_environment", () =>
+              getRoutineEnvForExecutionIssue(agent.companyId, sourceIssueForPrefetch),
+            ),
+          loadWorkspaceReads: () => readPostCheckoutWorkspaceScope(prefetchScope),
+          loadEarlySshAuth:
+            !routerHasPersistedInput && !prefetchScope.taskEnvironmentId
+              ? () =>
+                  resolveSshAuthenticationBeforeRouting({
+                    agentDefaultEnvironmentId: agent.defaultEnvironmentId,
+                    lowTrustIssueEnvironmentId: null,
+                    environmentsSvc,
+                    instanceSettings,
+                  })
+              : undefined,
+        });
+        let checkedOutIssue: Awaited<ReturnType<typeof issuesSvc.checkout>> | null = null;
+        try {
+          checkedOutIssue = await timePreparation("issue_checkout", () => issuesSvc.checkout(
+            issueId,
+            agent.id,
+            typeof context.workspaceReconstructionActionId === "string" ? ["todo"] : ["todo", "backlog", "blocked"],
+            run.id,
+            { companyId: agent.companyId, includeLabels: false },
+          ));
+          context[PAPERCLIP_HARNESS_CHECKOUT_KEY] = true;
+        } catch (error) {
+          if (!isCheckoutConflictError(error)) {
+            await Promise.allSettled([checkoutOverlappedPrefetch.drain(), earlyWarmFingerprintPrefetch?.drain()]);
+            throw error;
+          }
+          context[PAPERCLIP_HARNESS_CHECKOUT_KEY] = false;
+        }
+        try {
+          issueContext = checkedOutIssue
+            ? mergeCheckedOutIssueIntoExecutionContext(issueContext, checkedOutIssue)
+            : await timePreparation("issue_context", () => getIssueExecutionContext(agent.companyId, issueId));
+        } catch (error) {
+          await Promise.allSettled([checkoutOverlappedPrefetch.drain(), earlyWarmFingerprintPrefetch?.drain()]);
+          throw error;
+        }
+      }
+      if (
+        issueId &&
+        ((issueContext?.status === "in_review" &&
+          CHAT_PROVIDERS.some(
+            (provider) =>
+              context.source === `chat:${provider}` ||
+              context.source === `chat:${provider}:recovery`,
+          )) ||
+          (context.source === "issue.interaction.respond" &&
+            context.externalChatContinuation === true &&
+            context.interactionKind === "ask_user_questions" &&
+            ["in_progress", "in_review"].includes(issueContext?.status ?? "")))
+      ) {
+        let denialReason: ReviewedChatBindingDenialReason | null = null;
+        const attested = await attestReviewedExternalChatRun({
+          db,
+          companyId: agent.companyId,
+          agentId: agent.id,
+          issueId,
+          runId: run.id,
+          contextSnapshot: context,
+          onQuestionResponseAttested: (answeredAtMs) => {
+            attestedQuestionResponseAtMs = answeredAtMs;
+          },
+          onDenied: (reason) => {
+            denialReason = reason;
+          },
+        });
+        if (!attested) throw new ReviewedChatBindingDeniedError(denialReason);
+        context[PAPERCLIP_EXTERNAL_CHAT_EXECUTION_BOUND_KEY] = true;
+      }
+      const wakeCommentId = deriveCommentId(context, null);
+      let issueAssigneeOverrides =
+        issueContext && issueContext.assigneeAgentId === agent.id
+          ? parseIssueAssigneeAdapterOverrides(
+              issueContext.assigneeAdapterOverrides,
+            )
+          : null;
+      const isolatedWorkspacesEnabled =
+        experimentalInstanceSettings.enableIsolatedWorkspaces;
+      // Inert on its own: the operator default only reaches the resolver when
+      // isolated workspaces are enabled at all, so a stack that has one flag
+      // without the other keeps its current behavior.
+      const defaultIsolatedWorkspacesEnabled =
+        isolatedWorkspacesEnabled &&
+        experimentalInstanceSettings.enableIsolatedWorkspacesByDefault;
+      const executionWorkspaceId = issueContext?.executionWorkspaceId;
+      const projectWorkspaceId = issueContext?.projectWorkspaceId;
+      const taskProjectId = issueContext ? issueContext.projectId : contextProjectId;
+      const acceptedPlanContinuationWake = issueContext && !isConversation(issueContext)
+        ? readNonEmptyString(context.workspaceRefreshReason) ===
+            "accepted_plan_confirmation" ||
+          (issueContext.workMode === "planning" &&
+            readNonEmptyString(context.interactionKind) ===
+              "request_confirmation" &&
+            readNonEmptyString(context.interactionStatus) === "accepted")
+        : false;
+      const taskEnvironmentId = parseIssueExecutionWorkspaceSettings(issueContext?.executionWorkspaceSettings, { includeEnvironmentId: true })?.environmentId ?? null;
+      const reusableCheckoutPrefetch = await selectReusablePostCheckoutPrefetch(checkoutOverlappedPrefetch, {
+        taskProjectId,
+        executionWorkspaceId,
+        projectWorkspaceId,
+        taskEnvironmentId,
+      });
+      const applyPlanWakeDecisionToContext = (
+        decision: Awaited<ReturnType<typeof resolveAcceptedPlanWakeRoutingDecision>>,
+      ) => {
+        if (decision) {
+          context.forceFreshSession = true;
+          context.acceptedPlanWakeRouting = {
+            reason: "other_issue_claim_in_flight",
+            otherActiveClaimIssueId: decision.otherActiveClaimIssueId,
+            otherActiveClaimIdentifier: decision.otherActiveClaimIdentifier,
+            otherActiveClaimTitle: decision.otherActiveClaimTitle,
+          };
+          if (decision.suppressAcceptedContinuation) {
+            clearInteractionContinuationWakeContext(context);
+            delete context.workspaceRefreshReason;
+          }
+        } else {
+          delete context.acceptedPlanWakeRouting;
+        }
+      };
+      const postCheckoutWave = await executePostCheckoutPreparationWave({
+        loadRoutineEnv: () =>
+          reusableCheckoutPrefetch
+            ? reusableCheckoutPrefetch.routineEnvPromise
+            : timePreparation("routine_environment", () =>
+                getRoutineEnvForExecutionIssue(agent.companyId, issueContext),
+              ),
+        loadPlanWake: () =>
+          issueContext
+            ? timePreparation("plan_wake_routing", () =>
+                resolveAcceptedPlanWakeRoutingDecision({
+                  db,
+                  companyId: agent.companyId,
+                  agentId: agent.id,
+                  issueId,
+                  acceptedPlanContinuationWake,
+                  contextSnapshot: context,
+                }),
+              )
+            : Promise.resolve(null),
+        applyPlanWakeBeforeIdentity: applyPlanWakeDecisionToContext,
+        waitForPlanWakeBeforeIdentity: acceptedPlanContinuationWake,
+        loadIdentity: async (resolvedRoutineEnv) => {
+          const resolvedResponsibleUserId = await timePreparation("responsible_user", () =>
+            resolveResponsibleUserIdForRun({
+              run,
+              contextSnapshot: context,
+              issueContext,
+              routineEnvContext: resolvedRoutineEnv,
+            }),
+          );
+          return timePreparation("run_identity", () =>
+            initializeRunIdentity(db, {
+              companyId: agent.companyId,
+              runId: run.id,
+              responsibleUserId: resolvedResponsibleUserId,
+              interactionId: readNonEmptyString(context.interactionId),
+              issueId,
+              messageIds:
+                (run.retryOfRunId || context.retryOfRunId) && !isFailedChatRunRetry
+                  ? []
+                  : queuedCommentIdsFromRunContext(context).length
+                    ? queuedCommentIdsFromRunContext(context)
+                    : Array.isArray(context.wakeCommentIds)
+                      ? context.wakeCommentIds.filter(
+                          (id): id is string => typeof id === "string",
+                        )
+                      : wakeCommentId
+                        ? [wakeCommentId]
+                        : [],
+              parentContextId:
+                run.retryOfRunId || context.retryOfRunId
+                  ? null
+                  : (readNonEmptyString(context.originIdentityContextId) ??
+                    (run.triggerDetail === "manual" || context.parentRunId
+                      ? null
+                      : (issueContext?.continuationIdentityContextId ??
+                        issueContext?.originIdentityContextId))),
+              parentRunId:
+                run.retryOfRunId ??
+                readNonEmptyString(context.retryOfRunId) ??
+                readNonEmptyString(context.parentRunId),
+              cause:
+                readNonEmptyString(context.executionIdentityCause) ??
+                readNonEmptyString(context.wakeReason) ??
+                "dispatch",
+            }),
+          );
+        },
+        loadWorkspaceAndTrust: async () => {
+          const [
+            taskWorkspaceIntentRows,
+            boundSourceWorkspace,
+            prefetchedWorkspaceSourceRows,
+            taskProjectContext,
+          ] = reusableCheckoutPrefetch
+            ? await reusableCheckoutPrefetch.workspaceReadsPromise
+            : await readPostCheckoutWorkspaceScope({
+                taskProjectId,
+                executionWorkspaceId,
+                projectWorkspaceId,
+              });
+          const [taskWorkspaceIntentRow] = taskWorkspaceIntentRows;
+          const [selectedWorkspaceSource] =
+            !externalProvider && !boundSourceWorkspace && projectWorkspaceId
+              ? executionWorkspaceId
+                ? await timePreparation("workspace_context", () =>
+                    db
+                      .select({ projectId: projectWorkspaces.projectId })
+                      .from(projectWorkspaces)
+                      .where(and(eq(projectWorkspaces.id, projectWorkspaceId), eq(projectWorkspaces.companyId, agent.companyId))),
+                  )
+                : prefetchedWorkspaceSourceRows
+              : [];
+          const executionProjectId = externalProvider
+            ? null
+            : boundSourceWorkspace
+              ? boundSourceWorkspace.projectId
+              : taskWorkspaceIntentRow?.intent?.selection.kind === "task_directory"
+                ? null
+                : selectedWorkspaceSource?.projectId ?? (taskProjectContext?.hasWorkspace ? taskProjectId : null);
+          const workspaceProjectContext = externalProvider
+            ? null
+            : executionProjectId === taskProjectId
+              ? taskProjectContext
+              : await loadProjectContext(executionProjectId);
+          const workspacePolicyContext =
+            workspaceProjectContext ??
+            (!boundSourceWorkspace && !taskWorkspaceIntentRow?.intent && !issueContext?.projectWorkspaceId
+              ? taskProjectContext
+              : null);
+          const [parsedProjectExecutionWorkspacePolicy, retainedTrust] = await Promise.all([
+            workspacePolicyContext?.hasWorkspace
+              ? effectiveProjectWorkspacePolicy(
+                  db,
+                  agent.companyId,
+                  workspacePolicyContext.executionWorkspacePolicy,
+                  workspacePolicyContext.hasGitSource,
+                )
+              : Promise.resolve(sourcelessProjectWorkspacePolicy(workspacePolicyContext?.executionWorkspacePolicy)),
+            timePreparation("trust_preset", () =>
+              resolveAndRetainRunTrustPreset(db, {
+                companyId: agent.companyId,
+                agentId: agent.id,
+                runId: run.id,
+                agent: {
+                  companyId: agent.companyId,
+                  permissions: agent.permissions,
+                },
+                project: taskProjectContext
+                  ? { companyId: agent.companyId, executionWorkspacePolicy: taskProjectContext.executionWorkspacePolicy }
+                  : null,
+                workspaceSourceProject:
+                  workspaceProjectContext && workspaceProjectContext.id !== taskProjectContext?.id
+                    ? { companyId: agent.companyId, executionWorkspacePolicy: workspaceProjectContext.executionWorkspacePolicy }
+                    : null,
+                issue: issueContext
+                  ? {
+                      companyId: agent.companyId,
+                      executionPolicy: issueContext.executionPolicy,
+                    }
+                  : null,
+              }),
+            ),
+          ]);
+          return {
+            taskWorkspaceIntentRow,
+            boundSourceWorkspace,
+            selectedWorkspaceSource,
+            taskProjectContext,
+            executionProjectId,
+            workspaceProjectContext,
+            parsedProjectExecutionWorkspacePolicy,
+            retainedTrust,
+          };
+        },
+        loadEarlySshAuth: !routerHasPersistedInput && !taskEnvironmentId
+          ? () =>
+              reusableCheckoutPrefetch?.earlySshAuthPromise ??
+              resolveSshAuthenticationBeforeRouting({
+                agentDefaultEnvironmentId: agent.defaultEnvironmentId,
+                lowTrustIssueEnvironmentId: null,
+                environmentsSvc,
+                instanceSettings,
+              })
+          : undefined,
+      });
+      const {
+        routineEnvContext,
+        acceptedPlanWakeRoutingDecision,
+        identity: identityContext,
+        earlySshAuth,
+      } = postCheckoutWave;
+      const {
+        taskWorkspaceIntentRow,
+        boundSourceWorkspace,
+        selectedWorkspaceSource,
+        taskProjectContext,
+        executionProjectId,
+        workspaceProjectContext,
+        parsedProjectExecutionWorkspacePolicy,
+        retainedTrust,
+      } = postCheckoutWave.workspaceAndTrust;
+      if (issueContext) {
+        if (taskProjectId) context.projectId = taskProjectId;
+        else delete context.projectId;
+      }
+      let responsibleUserId: string | null = identityContext.responsibleUserId;
+      const freshRetryFallback = freshWorkspace?.mode === "fresh_isolated_workspace" ? freshWorkspace : undefined;
+      let retryWorkspaceCandidate: Extract<ContinuationReadiness, { mode: "reuse_issue_workspace" }> | undefined;
+      if (issueId && freshRetryFallback && !externalProvider &&
+          parseObject(context.retryWorkspaceRefusal).intentId !== freshRetryFallback.retryIntentId) {
+        let verifyManagedWorkspace = false;
+        const retained = await timePreparation("workspace_verification", () =>
+          verifyRetryWorkspace(db, pluginWorkerManager, run, issueId, responsibleUserId, freshRetryFallback,
+            agent.adapterType === "paperclip_runner" && pluginWorkerManager
+              ? { selectCandidate: async () => { verifyManagedWorkspace = true; return true; } } : { context }));
+        if (retained.mode === "reuse_issue_workspace") {
+          freshWorkspace = retained;
+          if (verifyManagedWorkspace)
+            retryWorkspaceCandidate = retained;
+        }
+      }
+      run = {
+        ...run,
+        activeIdentityContextId: identityContext.id,
+        responsibleUserId,
+      };
+      context.executionIdentityRunId = run.id;
+      const shouldPersistIssueResponsibleUser = Boolean(
+        responsibleUserId &&
+        issueContext &&
+        !issueContext.responsibleUserId,
+      );
+      if (shouldPersistIssueResponsibleUser && issueContext && responsibleUserId) {
+        issueContext = { ...issueContext, responsibleUserId };
+      }
+      const projectExecutionWorkspacePolicy =
+        applyDefaultIsolatedExecutionWorkspacePolicy({
+          projectPolicy: gateProjectExecutionWorkspacePolicy(
+            parsedProjectExecutionWorkspacePolicy,
+            isolatedWorkspacesEnabled || Boolean(parsedProjectExecutionWorkspacePolicy?.storageProviderPluginId),
+          ),
+          defaultIsolatedWorkspacesEnabled,
+          hasProjectWorkspace: workspaceProjectContext?.hasWorkspace ?? false,
+        });
+      const runtimeWorkspaceSelectionEnabled = !externalProvider && (freshWorkspace?.mode === "fresh_isolated_workspace" || taskWorkspaceRuntimeSelectionEnabled({ legacyUiEnabled: isolatedWorkspacesEnabled || Boolean(projectExecutionWorkspacePolicy?.storageProviderPluginId), hasTypedSelection: Boolean(taskWorkspaceIntentRow?.intent), hasBinding: Boolean(issueContext?.executionWorkspaceId) }));
+      const parsedIssueExecutionWorkspaceSettings =
+        parseIssueExecutionWorkspaceSettings(
+          issueContext?.executionWorkspaceSettings,
+        );
+      const issueExecutionWorkspaceSettings = runtimeWorkspaceSelectionEnabled
+        ? parsedIssueExecutionWorkspaceSettings
+        : null;
+      const environmentExecutionWorkspaceSettings =
+        selectEnvironmentExecutionWorkspaceSettings(
+          parsedIssueExecutionWorkspaceSettings,
+          runtimeWorkspaceSelectionEnabled,
+        );
+      const trustPreset = retainedTrust.trustPreset;
+      if (retainedTrust.executionPolicy !== undefined) {
+        context.executionPolicy = retainedTrust.executionPolicy;
+      }
+      let config = parseObject(agent.adapterConfig);
+      if (agent.adapterType === "paperclip_runner") {
+        const homeConfig = bindHeartbeatRunnerHomeMode(config, savedRouterInput);
+        if ("homeMode" in homeConfig) config = { ...config, homeMode: homeConfig.homeMode };
+      }
+      const persistedRouterPoolId = routerHasPersistedInput ? readNonEmptyString(parseObject(context.aiRouterSelection).poolId) : null;
+      const sshAuthentication = routerHasPersistedInput
+        ? null
+        : !taskEnvironmentId
+          ? earlySshAuth
+          : await resolveSshAuthenticationBeforeRouting({
+              agentDefaultEnvironmentId: agent.defaultEnvironmentId,
+              lowTrustIssueEnvironmentId: trustPreset.kind === "low_trust_review" ? taskEnvironmentId : null,
+              environmentsSvc, instanceSettings,
+            });
+      // A task that names its own environment left the usage-limit check
+      // undecided before workspace preparation. Its account is known now.
+      if (taskEnvironmentId && !routerHasPersistedInput && await deferRunForProviderLimit(run, agent, {
+        resumingAdmittedRun: !!runOptions.nativeLeaseOwner,
+        conversation: isConversation(conversationIdentity),
+        sshAuthentication,
+      })) return;
+      if (agent.adapterType === "paperclip_runner" && sshAuthentication) {
+        config = { ...config, homeMode: sshAuthentication === "host" ? "preconfigured" : "isolated" };
+      }
+      const preconfiguredHome = agent.adapterType === "paperclip_runner" && config.homeMode === "preconfigured";
+      const requestedAiBinding = preconfiguredHome || sshAuthentication === "host" ? undefined : persistedRouterPoolId ? { mode: "router" as const, connectionId: persistedRouterPoolId } : agent.runtimeConfig?.aiConnection ? aiRuntimeConnectionBindingSchema.parse(agent.runtimeConfig.aiConnection) : undefined;
+      let aiBinding = requestedAiBinding?.mode === "router" ? undefined : requestedAiBinding;
+      const originalAiIssueOverrides = issueAssigneeOverrides;
+      if (requestedAiBinding?.mode === "router") {
+        try {
+          const routerTaskKey = readNonEmptyString(context.aiRouterTaskKey) ?? taskKey ?? run.id;
+          // A retry must retain the original run-key affinity even if the host
+          // crashes after committing a pin but before recording its selection.
+          if (routerTaskKey !== run.contextSnapshot?.aiRouterTaskKey) {
+            await db.update(heartbeatRuns).set({ contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify({ aiRouterTaskKey: routerTaskKey })}::jsonb` }).where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, agent.companyId)));
+          }
+          context.aiRouterTaskKey = routerTaskKey;
+          const savedIdentity = taskSession?.sessionParamsJson?.paperclipAiCredentialIdentity;
+          const selection = await aiConnectionRouterService(db, pluginWorkerManager).resolve({
+            companyId: agent.companyId, poolId: requestedAiBinding.connectionId, agentId: agent.id,
+            userId: responsibleUserId, adapterType: agent.adapterType, taskKey: String(context.aiRouterTaskKey),
+            overrides: issueAssigneeOverrides?.adapterConfig ?? {},
+            existingGrantId: typeof savedIdentity === "string" ? savedIdentity.split(":")[0] : undefined,
+            requireExisting: Boolean(taskSession?.sessionDisplayId) && !shouldResetTaskSessionForWake(context),
+            persisted: routerHasPersistedInput ? context.aiRouterSelection as AiConnectionRouterSelection | undefined : undefined,
+          });
+          aiBinding = selection.binding;
+          // Provider-specific fields from the configured harness must not leak into the selected member.
+          config = applyAiConnectionRouterTaskSettings(config, selection);
+          if (issueAssigneeOverrides) issueAssigneeOverrides = { ...issueAssigneeOverrides, adapterConfig: applyAiConnectionRouterTaskSettings(issueAssigneeOverrides.adapterConfig ?? {}, selection) };
+          agent = { ...agent, adapterConfig: config };
+          context.aiRouterSelection = selection;
+          await db.update(heartbeatRuns).set({ contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify({ aiRouterTaskKey: context.aiRouterTaskKey, aiRouterSelection: selection })}::jsonb` }).where(eq(heartbeatRuns.id, run.id));
+          await appendRunEvent(run, { eventType: "lifecycle", stream: "system", level: "info", message: "Using task-pinned pool account", payload: { poolId: selection.poolId, memberId: selection.memberId, provider: aiBinding.provider, model: config.model, notes: selection.notes } });
+        } catch (error) {
+          if (error instanceof AiConnectionPoolExhausted && !routerHasPersistedInput) {
+            const now = new Date();
+            context.aiConnectionBusyDeferredWhileAssignee = issueContext?.assigneeAgentId === agent.id;
+            const cancelled = await setRunStatusIfRunning(run.id, "cancelled", {
+              error: error.message, errorCode: error.code, finishedAt: now,
+              resultJson: {
+                executionRecovery: { kind: "ai_connection_wait", providerWorkStarted: false },
+                cancellation: {
+                  source: "control_plane",
+                  expected: true,
+                  initiator: { type: "system" },
+                  reason: "Waiting for an AI connection pool account",
+                  recordedAt: now.toISOString(),
+                },
+                retryAt: error.retryAt,
+              },
+              contextSnapshot: context,
+            });
+            if (cancelled.updated) {
+              await setWakeupStatus(run.wakeupRequestId, "cancelled", { finishedAt: now, error: error.message });
+              const retry = await scheduleBoundedRetryForRun(cancelled.run ?? run, agent, { now, retryReason: AI_CONNECTION_POOL_WAIT_RETRY_REASON, wakeReason: "ai_connection_pool_retry", maxAttempts: (run.scheduledRetryAttempt ?? 0) + 1, delayMs: Math.max(1000, Date.parse(error.retryAt) - Date.now()) });
+              if (retry.outcome !== "scheduled") await releaseIssueExecutionAndPromote(cancelled.run ?? run);
+              await finalizeAgentStatus(run.agentId, "cancelled");
+            }
+            return;
+          }
+          throw new ConfigurationIncompleteFailure(error instanceof Error ? error.message : "Configure this connection pool", { configurationIncomplete: { reason: "ai_connection_unavailable", companyId: agent.companyId, agentId: agent.id, responsibleUserId, actionUrl: `/agents/${agent.id}/runtime`, fingerprint: `ai-router:${requestedAiBinding.connectionId}` } });
+        }
+      }
+      if (isConversation(issueContext)) {
+        delete context.resumeSessionParams;
+        delete context.resumeSessionDisplayId;
+        delete context.executionContinuation;
+        delete context.paperclipContinuationSummary;
+      }
+      const taskSessionDecodedParams = normalizeSessionParams(
+        sessionCodec.deserialize(context.workspaceSelectionChanged ? null : taskSession?.sessionParamsJson ?? null),
+      );
+      const explicitResumeSessionParams = normalizeResumeParamsForAdapter(
+        agent.adapterType,
+        sessionCodec.deserialize(parseObject(context.resumeSessionParams)),
+      );
+      const explicitResumeSessionDisplayId = truncateDisplayId(
+        readNonEmptyString(context.resumeSessionDisplayId) ??
+          (sessionCodec.getDisplayId
+            ? sessionCodec.getDisplayId(explicitResumeSessionParams)
+            : null) ??
+          readNonEmptyString(explicitResumeSessionParams?.sessionId),
+      );
+      const resolvedExecutionWorkspaceMode = resolveExecutionWorkspaceMode({
+        projectPolicy: projectExecutionWorkspacePolicy,
+        issueSettings: issueExecutionWorkspaceSettings,
+        legacyUseProjectWorkspace:
+          issueAssigneeOverrides?.useProjectWorkspace ?? null,
+      });
+      const workspaceInputs = () => {
+        const requestedExecutionWorkspaceMode = freshWorkspace?.mode === "fresh_isolated_workspace"
+          ? "isolated_workspace" : trustPreset.kind === "low_trust_review" &&
+          resolvedExecutionWorkspaceMode === "shared_workspace"
+            ? "isolated_workspace"
+            : resolvedExecutionWorkspaceMode;
+        const issueRef = issueContext
+          ? {
+              id: issueContext.id,
+              identifier: issueContext.identifier,
+              title: issueContext.title,
+              status: issueContext.status,
+              priority: issueContext.priority,
+              workMode: issueContext.workMode,
+              conversationAgentId: issueContext.conversationAgentId,
+              conversationUserId: issueContext.conversationUserId,
+              reviewPolicy: issueContext.reviewPolicy,
+              description: issueContext.description,
+              projectId: issueContext.projectId,
+              projectWorkspaceId: issueContext.projectWorkspaceId,
+              executionWorkspaceId: freshWorkspace?.mode === "fresh_isolated_workspace" ? null : issueContext.executionWorkspaceId,
+              executionWorkspacePreference: freshWorkspace?.mode === "fresh_isolated_workspace" ? "create_new" : issueContext.executionWorkspacePreference,
+            }
+          : null;
+        return { requestedExecutionWorkspaceMode, issueRef };
+      };
+      let { requestedExecutionWorkspaceMode, issueRef } = workspaceInputs();
+      const storedLedgerScope = parseObject(parseObject(run.usageJson).ledgerScope);
+      const persistLedgerScope = async () => {
+        const updateIssueResponsibleUserPromise =
+          shouldPersistIssueResponsibleUser && issueContext && responsibleUserId
+            ? db
+                .update(issues)
+                .set({ responsibleUserId, updatedAt: new Date() })
+                .where(
+                  and(
+                    eq(issues.companyId, agent.companyId),
+                    eq(issues.id, issueContext.id),
+                    isNull(issues.responsibleUserId),
+                  ),
+                )
+            : Promise.resolve(undefined);
+        const [scopeResult, responsibleUserResult] = await Promise.allSettled([
+          (async () => {
+            const scope = Object.keys(storedLedgerScope).length > 0
+              ? storedLedgerScope
+              : await resolveLedgerScopeForRun(db, agent.companyId, run);
+            await db.update(heartbeatRuns).set({
+              usageJson: sql`coalesce(${heartbeatRuns.usageJson}, '{}'::jsonb) || ${JSON.stringify({ ledgerScope: scope })}::jsonb`,
+            }).where(eq(heartbeatRuns.id, run.id));
+            return scope;
+          })(),
+          updateIssueResponsibleUserPromise,
+        ]);
+        if (responsibleUserResult.status === "rejected") throw responsibleUserResult.reason;
+        if (scopeResult.status === "rejected") throw scopeResult.reason;
+        return scopeResult.value;
+      };
+      const selectWorkspace = async () => {
+        const sourceWorkspaceConfig = buildExecutionWorkspaceAdapterConfig({
+          agentConfig: config,
+          projectPolicy: projectExecutionWorkspacePolicy,
+          issueSettings: issueExecutionWorkspaceSettings,
+          mode: requestedExecutionWorkspaceMode,
+          legacyUseProjectWorkspace:
+            issueAssigneeOverrides?.useProjectWorkspace ?? null,
+          adapterConfigOverrides: {
+            ...Object.fromEntries(Object.entries(issueAssigneeOverrides?.adapterConfig ?? {}).filter(([key]) => requestedAiBinding?.mode !== "router" || !["provider", "acpxAgent", "model", "modelReasoningEffort", "reasoningEffort", "effort", "variant"].includes(key))),
+            ...(requestedAiBinding?.mode === "router" ? parseObject(parseObject(context.aiRouterSelection).runtimeConfig) : {}),
+          },
+        });
+        const selection = await timePreparation("environment_selection", () => selectHeartbeatEnvironment(db, {
+          run, agent,
+          task: { issueRef, issueContext, issueId, context, executionProjectId, workspaceProjectContext, boundSourceWorkspace,
+            freshWorkspace, hasSelectedWorkspaceSource: Boolean(selectedWorkspaceSource), taskWorkspaceIntent: taskWorkspaceIntentRow?.intent ?? null, responsibleUserId },
+          policy: {
+            trustPreset, requestedExecutionWorkspaceMode, isolatedWorkspacesEnabled: runtimeWorkspaceSelectionEnabled,
+            projectExecutionWorkspacePolicy, issueExecutionWorkspaceSettings,
+          },
+          config: { config, sourceWorkspaceConfig, issueAssigneeOverrides },
+          services: { executionWorkspacesSvc, environmentsSvc, instanceSettings, findSharedWorkspaceHolder, findExecutionWorkspaceHolder },
+        }));
+        return { ...selection, sourceWorkspaceConfig };
+      };
+      const adoptingLiveRunner = adoptsLiveRemoteRunner({
+        run,
+        restartRecovery: runOptions.nativeRestartRecovery,
+        leaseOwner: runOptions.nativeLeaseOwner,
+      });
+      let prefetchedWarm: WarmPrepareSpeculation | null = null;
+      const selectWorkspaceWithWarmPrefetch = async () => {
+        const selection = await selectWorkspace();
+        if (issueRef?.workMode !== "skill_test") {
+          const effectiveRequestedMode = selection.detachedCrossStorageReview
+            ? "isolated_workspace"
+            : requestedExecutionWorkspaceMode;
+          prefetchedWarm = prefetchHeartbeatWarmExecutionConfiguration(db, {
+            run,
+            agent,
+            issueId,
+            context,
+            responsibleUserId,
+            acceptedPlanContinuationWake,
+            taskProjectContext,
+            routineEnvContext,
+            adoptingLiveRunner,
+            sourceWorkspaceConfig: selection.sourceWorkspaceConfig,
+            aiBinding,
+            policy: {
+              trustPreset,
+              useIsolatedTaskDirectory: selection.useIsolatedTaskDirectory,
+              explicitTaskDirectory: selection.explicitTaskDirectory,
+              requestedExecutionWorkspaceMode: effectiveRequestedMode,
+            },
+            environment: selection,
+            pluginWorkerManager,
+            earlyFingerprintPrefetch: earlyWarmFingerprintPrefetch,
+            bindHomeMode: bindHeartbeatRunnerHomeMode,
+          });
+        }
+        return selection;
+      };
+      let preparedTaskAndEnvironment: Awaited<ReturnType<typeof executeParallelTaskAndEnvironmentPreparation<
+        Awaited<ReturnType<typeof prepareHeartbeatTaskContext>>,
+        Awaited<ReturnType<typeof persistLedgerScope>>,
+        Awaited<ReturnType<typeof selectWorkspace>>
+      >>>;
+      let workspaceSelection: Awaited<ReturnType<typeof selectWorkspace>>;
+      let executionConfiguration: Awaited<ReturnType<typeof prepareHeartbeatExecutionConfiguration>>;
+      try {
+        preparedTaskAndEnvironment = await executeParallelTaskAndEnvironmentPreparation({
+          context,
+          prepareTaskContext: () => timePreparation("task_context", () => prepareHeartbeatTaskContext(db, {
+            run, agent,
+            task: { issueRef, issueContext, context, taskSession },
+            policy: { trustPreset, experimentalInstanceSettings, recovering: Boolean(runOptions.nativeRestartRecovery || runOptions.nativeLeaseOwner) },
+            services: { issuesSvc, getPinnedSkillTestContext },
+          })),
+          persistLedgerScope,
+          selectWorkspace: selectWorkspaceWithWarmPrefetch,
+        });
+        workspaceSelection = preparedTaskAndEnvironment.workspaceSelection;
+        if (workspaceSelection.detachedCrossStorageReview) {
+          requestedExecutionWorkspaceMode = "isolated_workspace";
+        }
+        executionConfiguration = await timePreparation("execution_configuration", () => prepareHeartbeatExecutionConfiguration(db, {
+          run, agent,
+          task: { issueId, context, responsibleUserId, acceptedPlanContinuationWake, acceptedPlanWakeRoutingDecision, taskProjectContext, routineEnvContext, pinnedSkillTest: preparedTaskAndEnvironment.taskContext.pinnedSkillTest,
+            adoptingLiveRunner },
+          config: { sourceWorkspaceConfig: workspaceSelection.sourceWorkspaceConfig, aiBinding },
+          policy: { trustPreset, useIsolatedTaskDirectory: workspaceSelection.useIsolatedTaskDirectory,
+            explicitTaskDirectory: workspaceSelection.explicitTaskDirectory, requestedExecutionWorkspaceMode },
+          environment: workspaceSelection,
+          services: { secretsSvc, companySkills, appendRunEvent, finalizeAiConnectionBusyDeferral, pluginWorkerManager },
+          onFailureSecretsResolved: (readSecrets) => { readFailureReportSecrets = () => [...readSecrets(), ...identityRedactor.values]; },
+          onManagedAiRuntimeAcquired: (runtime) => { managedAiRuntime = runtime; },
+          onCloudTrialRuntimeCleanup: (cleanup) => { cloudTrialRuntimeCleanup = cleanup; },
+          onIdentityRedactorPrepared: (redactor) => { identityRedactor = redactor; },
+          prefetchedWarm,
+          earlyFingerprintPrefetch: earlyWarmFingerprintPrefetch,
+        }));
+      } finally {
+        await Promise.allSettled([
+          (prefetchedWarm as WarmPrepareSpeculation | null)?.dispose(),
+          earlyWarmFingerprintPrefetch?.drain(),
+        ]);
+      }
+      const {
+        continuationSummary, executionContinuation, paperclipWakePayload, safeWakeComments, safeWakeCommentContext, pinnedSkillTest,
+      } = preparedTaskAndEnvironment.taskContext;
+      const runLedgerScope = preparedTaskAndEnvironment.ledgerScope;
+      if (!executionConfiguration.prepared) return;
+      let { mergedConfig, configSnapshot } = executionConfiguration;
+      const { runScopedMentionedSkillKeys, githubSelection, useHostGitHub,
+        resolvedConfig, configuredTaskEnvironment, secretKeys, secretManifest,
+        runtimeSkillEntries, nativeRunnerPreparationSpans, agentIdentity, observability,
+      } = executionConfiguration;
+      let { runtimeConfig } = executionConfiguration;
+      const resolvedFailureSecrets = readFailureReportSecrets();
+      readFailureReportSecrets = () => [
+        ...resolvedFailureSecrets,
+        ...identityRedactor.values,
+        ...collectRunFailureSecretValues(runtimeConfig.env, secretKeys),
+      ];
+      const prepareSession = () => timePreparation("session", () => prepareHeartbeatSession(db, {
+        run, agent,
+        task: { context, issueRef, issueContext, taskProjectContext, workspaceProjectContext, wakeCommentId, acceptedPlanContinuationWake, acceptedPlanWakeRoutingDecision },
+        session: { taskSession, taskSessionDecodedParams, explicitResumeSessionParams, explicitResumeSessionDisplayId, sessionCodec },
+        config: {
+          runtimeConfig, agentIdentity, issueAssigneeOverrides, originalAiIssueOverrides,
+          managedAiRuntime, aiBinding, requestedAiBinding, secretManifest, runtimeSkillEntries, routineEnvContext,
+        },
+        workspace: {
+          ...workspaceSelection, requestedExecutionWorkspaceMode, projectExecutionWorkspacePolicy, issueExecutionWorkspaceSettings,
+        },
+        environment: workspaceSelection,
+        getLatestAgentConfigRevision,
+      }));
+      let preparedSession = await prepareSession();
+      const prepareWorkspace = () => timePreparation("workspace", () => prepareHeartbeatWorkspace(db, {
+        run, agent, controllerLease, nativeRunnerPreparationSpans, signal: executionControl.controller.signal,
+        task: {
+          issueRef,
+          issueId,
+          wasIssueAssignee: issueContext?.assigneeAgentId === agent.id,
+          context,
+          responsibleUserId,
+          previousSessionParams: preparedSession.previousSessionParams,
+          retryWorkspaceCandidate,
+          workspaceSelection: taskWorkspaceIntentRow?.intent ?? null,
+          freshWorkspace,
+        },
+        policy: {
+          trustPreset,
+          isolatedWorkspacesEnabled: runtimeWorkspaceSelectionEnabled,
+          effectiveExecutionWorkspaceMode: workspaceSelection.effectiveExecutionWorkspaceMode,
+          requestedExecutionWorkspaceMode,
+          useIsolatedTaskDirectory: workspaceSelection.useIsolatedTaskDirectory,
+          nativeChatWorkspaceScope: workspaceSelection.nativeChatWorkspaceScope,
+          projectExecutionWorkspacePolicy,
+          issueExecutionWorkspaceSettings,
+          environmentExecutionWorkspaceSettings,
+          executionPolicy: workspaceSelection.executionPolicy,
+        },
+        environment: workspaceSelection,
+        config: {
+          mergedConfig,
+          configSnapshot,
+          secretManifest,
+          managedAiCredentialIdentity: managedAiRuntime?.identity,
+          runnerTaskResumeSessionId: run.nativeSessionId ?? preparedSession.taskResumeSessionId,
+        },
+        reuse: {
+          ...workspaceSelection,
+          runOptions,
+        },
+        services: {
+          workspaceWorkers: pluginWorkerManager,
+          envOrchestrator,
+          executionWorkspacesSvc,
+          workspaceOperationsSvc,
+          resolveWorkspaceForRun,
+          resolveReusedGitWorkspaceAnchor,
+          appendRunEvent,
+        },
+      }));
+      let preparedWorkspace;
+      try {
+        executionControl.controller.signal.throwIfAborted();
+        preparedWorkspace = await prepareWorkspace();
+      } catch (error) {
+        if (!(error instanceof RetryWorkspaceRefused) || !freshRetryFallback) throw error;
+        retryWorkspaceCandidate = undefined;
+        freshWorkspace = freshRetryFallback;
+        ({ requestedExecutionWorkspaceMode, issueRef } = workspaceInputs());
+        const selected = await selectWorkspace();
+        if (selected.selectedEnvironmentId !== workspaceSelection.selectedEnvironmentId)
+          throw new Error("Retry environment changed during workspace verification");
+        workspaceSelection = selected;
+        applyConcurrentWorkspaceNoteToContext(context, selected.concurrentWorkspaceNote);
+        if (selected.detachedCrossStorageReview) {
+          requestedExecutionWorkspaceMode = "isolated_workspace";
+        }
+        ({ mergedConfig, configSnapshot } = buildHeartbeatWorkspaceConfiguration(
+          { ...selected.sourceWorkspaceConfig, homeMode: mergedConfig.homeMode },
+          { trustPreset, useIsolatedTaskDirectory: selected.useIsolatedTaskDirectory,
+            explicitTaskDirectory: selected.explicitTaskDirectory, requestedExecutionWorkspaceMode },
+          selected.selectedEnvironmentId));
+        runtimeConfig = { ...runtimeConfig };
+        if (Object.hasOwn(mergedConfig, "workspaceStrategy")) runtimeConfig.workspaceStrategy = mergedConfig.workspaceStrategy;
+        else delete runtimeConfig.workspaceStrategy;
+        preparedSession = await prepareSession();
+        preparedWorkspace = await prepareWorkspace();
+      }
+      const {
+        persistedRunnerProfile,
+        persistedNativeExecutionInput,
+        isDotRun,
+        existingExecutionWorkspace,
+        nativeRecoveryExecutionWorkspaceId,
+        workspaceReuseRequest,
+        requestedShouldReuseExisting,
+        reusableExistingExecutionWorkspace,
+        requestedReusableExecutionWorkspaceConfig,
+        localEnvironment,
+        resolvedInstanceSettings,
+        environmentResolution,
+        effectiveExecutionWorkspaceMode,
+        executionPolicy,
+        selectedEnvironmentId,
+        selectedEnvironmentForConfig,
+        nativeChatWorkspaceScope,
+        nativeChatExpectedCwd: selectedNativeChatExpectedCwd,
+        materializeNativeChatWorktree,
+        explicitTaskDirectory,
+        useIsolatedTaskDirectory,
+        sourceWorkspaceConfig,
+      } = workspaceSelection;
+      let nativeChatExpectedCwd = selectedNativeChatExpectedCwd;
+      const { sessionConfigMetadata, configuredModel, resetTaskSession, sessionResetReason, taskSessionForRun, getFreshSessionHandoff, previousSessionParams } = preparedSession;
+      const {
+        resolvedWorkspace,
+        hostExecutionWorkspaceConfig,
+        skipHostProvision,
+        latestWorkspaceConfigMetadata,
+        workspaceConfigFreshness,
+        workspaceOperationRecorder,
+        executionWorkspace,
+        reusedExecutionWorkspace,
+        resolvedWorkspaceReusePolicy,
+        persistedExecutionWorkspace,
+        projectRepositoryPaths,
+        environmentAcquireStartedAtMs,
+        selectedEnvironment,
+        activeEnvironmentLease,
+        realizationResult,
+        environmentRealizeEndedAtMs,
+        workspaceRealization,
+        executionTarget,
+        workspaceRestoreSource,
+      } = preparedWorkspace;
+      if (
+        agent.adapterType === "paperclip_runner" &&
+        executionTarget?.kind === "remote" &&
+        executionTarget.transport === "sandbox" &&
+        executionTarget.runnerTask &&
+        executionTarget.sandboxLeaseAcquisition?.outcome === "created" &&
+        typeof executionTarget.sandboxLeaseAcquisition.providerLeaseId === "string" &&
+        executionTarget.sandboxLeaseAcquisition.providerLeaseId.length > 0 &&
+        !activeEnvironmentLease?.pluginTaskDescription &&
+        !runOptions.nativeRestartRecovery &&
+        !runOptions.nativeLeaseOwner &&
+        !readNativeReviewAssignmentContext(context)
+      ) {
+        const prefetchedTaskId = executionTarget.sandboxLeaseAcquisition.providerLeaseId;
+        const runnerTask = executionTarget.runnerTask;
+        prefetchPluginTaskDescriptionForRun(
+          run.id,
+          prefetchedTaskId,
+          Promise.resolve()
+            .then(() => runnerTask({ kind: "describe" }))
+            .then((result) =>
+              result && typeof result === "object" && (result as { kind?: unknown }).kind === "description"
+                ? (result as PluginTaskDescription)
+                : undefined,
+            )
+            .catch(() => undefined),
+        );
+      }
+      const preparedInstructions = instructionWorkingCopy = createHeartbeatInstructionWorkingCopy({
+        observabilityCompatibilityKey: observability?.compatibilityKey,
+        db, instructionCopies, readRun: () => run!, agent, context,
+        session: { taskSession, taskSessionForRun, sessionConfigMetadata },
+        workspace: { executionTarget, executionWorkspace, persistedExecutionWorkspace },
+        appendRunEvent,
+      });
+      if (managedAiRuntime && aiBinding) {
+        try {
+          await assertManagedAiProjectAuth({ ...resolvedConfig, cwd: executionWorkspace.cwd }, aiBinding.provider, executionTarget, {
+            deferRunnerTaskCapabilityCheck: agent.adapterType === "paperclip_runner" && !runOptions.nativeRestartRecovery,
+          });
+        } catch (error) {
+          throw classifyManagedProjectAuthFailure(error, agent.id);
+        }
+      }
+      const remoteExecution = realizationResult.remoteExecution;
+      if (nativeChatWorkspaceScope && materializeNativeChatWorktree) {
+        nativeChatExpectedCwd = nativeChatWorkspaceCwd(nativeChatWorkspaceScope, persistedExecutionWorkspace, true);
+      }
+      if (
+        nativeChatWorkspaceScope &&
+        (executionTarget?.kind === "remote" ||
+          path.resolve(executionWorkspace.cwd) !== nativeChatExpectedCwd)
+      ) {
+        throw new ConfigurationIncompleteFailure(
+          "External chat workspace realization did not preserve this task's isolated filesystem. Repair its workspace before retrying.",
+          {
+            configurationIncomplete: {
+              reason: "native_chat_workspace_realization_mismatch",
+              issueId,
+            },
+          },
+        );
+      }
+      const dispatchResolvedInteractionContinuationAfterAdmission = async <T>(
+        dispatch: (markDispatchStarted: () => void) => Promise<T>,
+        reservation: { id: string; reused: boolean },
+      ): Promise<
+        { dispatched: true; resultPromise: Promise<T> } | { dispatched: false }
+      > => {
+        // Recheck after preparation. The final locked gate commits a dispatch
+        // claim before entering adapter bootstrap or contacting a provider.
+        let chatGateResult: PromiseSettledResult<typeof run | null>;
+        let repairBlockResult: PromiseSettledResult<string | null>;
+        if (!needsFailedChatRetryAuthorization) {
+          const [leaseCheckResult, gateRes, repairRes] = await measureRunPhase("execution.dispatch_gate", () =>
+            Promise.allSettled([
+              authorizeFailedChatRetryExecution("dispatching"),
+              withChatControlRecoveryGate(
+                run,
+                "dispatch",
+                async () => run,
+                Boolean(
+                  runOptions.nativeLeaseOwner || runOptions.nativeRestartRecovery,
+                ),
+              ),
+              parseObject(context.legacyDispositionEpisode).id
+                ? recovery.legacyRepairDispatchBlock(run.id)
+                : Promise.resolve(null),
+            ]),
+          );
+          if (leaseCheckResult.status === "rejected") throw leaseCheckResult.reason;
+          chatGateResult = gateRes;
+          repairBlockResult = repairRes;
+        } else {
+          await authorizeFailedChatRetryExecution("dispatching");
+          [chatGateResult, repairBlockResult] = await measureRunPhase("execution.dispatch_gate", () =>
+            Promise.allSettled([
+              withChatControlRecoveryGate(
+                run,
+                "dispatch",
+                async () => run,
+                Boolean(
+                  runOptions.nativeLeaseOwner || runOptions.nativeRestartRecovery,
+                ),
+              ),
+              parseObject(context.legacyDispositionEpisode).id
+                ? recovery.legacyRepairDispatchBlock(run.id)
+                : Promise.resolve(null),
+            ]),
+          );
+        }
+        if (chatGateResult.status === "rejected") throw chatGateResult.reason;
+        if (!chatGateResult.value) return { dispatched: false };
+        if (repairBlockResult.status === "rejected") throw repairBlockResult.reason;
+        const repairBlock = repairBlockResult.value;
+        if (repairBlock) {
+          const cancelled = await setRunStatusIfRunning(run.id, "cancelled", {
+            finishedAt: new Date(), errorCode: "legacy_disposition_repair_suppressed",
+            error: `Disposition repair suppressed: ${repairBlock}`,
+          });
+          if (cancelled.updated) {
+            await setWakeupStatus(run.wakeupRequestId, "skipped", { finishedAt: new Date(), error: repairBlock });
+            await releaseIssueExecutionAndPromote(cancelled.run!, { suppressImmediateRecovery: true });
+            await finalizeAgentStatus(run.agentId, "cancelled");
+          }
+          return { dispatched: false };
+        }
+        const enforceContinuationOwnership = Boolean(issueId && (isFailedChatRunRetry || isResolvedInteractionContinuationWakeContext(context) ||
+          typeof context.workspaceReconstructionActionId === "string" ||
+          ["native_safe_replacement", "native_provider_overloaded", "native_environment_blocker", "native_agent_blocker_continuation",
+            "native_resume_refused_continuation"].includes(run.scheduledRetryReason ?? "")));
+        if (issueId && enforceContinuationOwnership) {
+          await options.beforeResolvedInteractionContinuationDispatchCheck?.({ runId: run.id, issueId });
+          await options.afterResolvedInteractionContinuationDispatchCheck?.({ runId: run.id, issueId });
+        }
+        const gate = await runDispatch.dispatchResolvedInteractionIfCurrent({
+          runId: run.id,
+          companyId: run.companyId,
+          expectedStatus: "running",
+          reservationId: reservation.id,
+          enforceContinuationOwnership,
+          ...(runOptions.nativeLeaseOwner ? { recoveryLeaseOwner: runOptions.nativeLeaseOwner } : {}),
+          // The gate persists admission under the ownership lock, then invokes
+          // this callback after commit so provider I/O holds no accounting lock.
+          dispatch,
+        });
 
-      const runningAgent = await db
-        .update(agents)
-        .set({ status: "running", updatedAt: new Date() })
-        .where(eq(agents.id, agent.id))
-        .returning()
-        .then((rows) => rows[0] ?? null);
+        if (gate.dispatched) return gate;
+        if ("admissionBlockReason" in gate) throw conflict(gate.admissionBlockReason);
+        if (gate.cancellation.outcome === "cancelled") {
+          applyRunDispatchPostCommitEffects(
+            gate.cancellation.postCommitEffects,
+          );
+        }
+        return { dispatched: false };
+      };
+      const dispatchResolvedInteractionContinuationWithAtomicGate = async <T>(
+        dispatch: (markDispatchStarted: () => void) => Promise<T>,
+      ) => {
+        const relinquished = async () => runOptions.nativeLeaseOwner !== undefined && await nativeRecoveryClaimRelinquished({
+          db, companyId: run.companyId, runId: run.id, leaseOwner: runOptions.nativeLeaseOwner });
+        // Admission can wait for accounting locks. Finish that wait before the
+        // final ownership gate, whose callback must enter the adapter directly.
+        const reservation = await measureRunPhase("execution.budget_reservation", () =>
+          reserveRunBudget(db, run.companyId, run.id,
+            readNonEmptyString(runLedgerScope.projectId), runLedgerScope, runOptions.nativeLeaseOwner, run.agentId))
+          .catch(async (error: unknown) => { throw await relinquished() ? new NativeControllerDetachedForRestartError() : error; });
+        crashPoint("budget.reservation.after_hold_before_dispatch");
+        let entered = false, handedOff = false;
+        try {
+          return await dispatchResolvedInteractionContinuationAfterAdmission((markDispatchStarted) => {
+            entered = true;
+            dispatchGateEntered = true;
+            return dispatch(markDispatchStarted);
+          }, reservation);
+        } catch (error) {
+          if (!entered && await relinquished()) {
+            handedOff = true;
+            throw new NativeControllerDetachedForRestartError();
+          }
+          throw error;
+        } finally {
+          if (!entered && !reservation.reused && !handedOff) {
+            await db.update(heartbeatRuns).set({ costAccountingPending: true,
+              usageJson: sql`coalesce(${heartbeatRuns.usageJson}, '{}'::jsonb) || '{"accountingProviderWorkStarted":false}'::jsonb`,
+            }).where(and(eq(heartbeatRuns.id, run.id), isNull(heartbeatRuns.costAccountedAt)));
+            await accountRunCost(db, run.id, budgetHooks).catch((err) => {
+              logger.warn({ err, runId: run.id }, "Undispatched reservation release remains pending");
+            });
+          }
+        }
+      };
+      if (!executionTarget || executionTarget.kind === "local") {
+        try {
+          runScratch = await prepareHeartbeatRunScratch({
+            companyId: agent.companyId,
+            agentId: agent.id,
+            runId: run.id,
+            issueId: issueRef?.id ?? null,
+            issueIdentifier: issueRef?.identifier ?? null,
+          });
+          const existingRuntimeEnv = parseObject(runtimeConfig.env);
+          const scratchEnv = buildHeartbeatRunScratchEnv(
+            existingRuntimeEnv,
+            runScratch,
+          );
+          runtimeConfig = {
+            ...runtimeConfig,
+            env: {
+              ...existingRuntimeEnv,
+              ...scratchEnv.env,
+            },
+          };
+          context.paperclipScratch = {
+            type: "heartbeat_run",
+            dir: runScratch.dir,
+            cleanupPolicy: "terminal_run",
+            marker: HEARTBEAT_RUN_SCRATCH_MARKER,
+            tempKeysApplied: scratchEnv.tempKeysApplied,
+          };
+        } catch (scratchPrepareError) {
+          runScratch = null;
+          delete context.paperclipScratch;
+          logger.warn(
+            {
+              err: scratchPrepareError,
+              runId: run.id,
+              issueId,
+              agentId: agent.id,
+            },
+            "failed to prepare heartbeat run scratch directory; continuing without scratch env",
+          );
+        }
+      } else {
+        delete context.paperclipScratch;
+      }
+      const gitExecutionEnv = await timePreparation("github_environment", () => prepareGitHubExecutionEnvironment({
+        target: executionTarget,
+        cwd: executionWorkspace.cwd,
+        env: Object.fromEntries(
+          Object.entries(parseObject(runtimeConfig.env)).filter(
+            (entry): entry is [string, string] => typeof entry[1] === "string",
+          ),
+        ),
+        hostCredentials: useHostGitHub,
+        // Networking is a controller-owned trust decision, independent of
+        // whether GitHub is configured or a credential can be acquired.
+        networkAccess:
+          trustPreset.kind === "standard" &&
+          process.env.PAPERCLIP_RUNNER_NETWORK_ACCESS !== "disabled",
+      }));
+      runtimeConfig = { ...runtimeConfig, env: gitExecutionEnv };
+      for (const key of MANAGED_GITHUB_TOKEN_KEYS) secretKeys.add(key);
+      context.githubAuthenticationMode = useHostGitHub ? "host" : "managed";
+      if (!useHostGitHub && !providerApiPlacement) {
+        const githubLaunchers = await timePreparation("github_launchers", () => prepareHeartbeatGitHubLaunchers({
+          native: agent.adapterType === "paperclip_runner",
+          githubConfigured: githubSelection.configured,
+          agentId: agent.id,
+          runId: run.id,
+          target: executionTarget,
+          cwd: executionWorkspace.cwd,
+          env: gitExecutionEnv,
+          brokerUrl: configuredPaperclipApiBaseUrl() ?? "",
+          createBrokerToken: () => createRuntimeToolsToken({
+            agentId: agent.id,
+            companyId: agent.companyId,
+            runId: run.id,
+            responsibleUserId: responsibleUserId ?? "",
+            scope: "github_credentials",
+          })?.token ?? "",
+        }));
+        githubLauncherLocation = githubLaunchers.cleanupLocation;
+        runtimeConfig = { ...runtimeConfig, env: githubLaunchers.env };
+        secretKeys.add("PAPERCLIP_GITHUB_BROKER_TOKEN");
+      }
+      context.paperclipEnvironment = selectedEnvironment && activeEnvironmentLease ? {
+        id: selectedEnvironment.id,
+        name: selectedEnvironment.name,
+        driver: selectedEnvironment.driver,
+        leaseId: activeEnvironmentLease.lease.id,
+        workspaceRealization,
+        sandboxLeaseAcquisition:
+          activeEnvironmentLease.lease.metadata?.sandboxLeaseAcquisition ??
+          null,
+        ...(typeof activeEnvironmentLease.lease.metadata?.remoteCwd === "string"
+          ? {
+              remoteCwd: activeEnvironmentLease.lease.metadata.remoteCwd,
+              host:
+                typeof activeEnvironmentLease.lease.metadata?.host === "string"
+                  ? activeEnvironmentLease.lease.metadata.host
+                  : undefined,
+              port:
+                typeof activeEnvironmentLease.lease.metadata?.port === "number"
+                  ? activeEnvironmentLease.lease.metadata.port
+                  : undefined,
+              username:
+                typeof activeEnvironmentLease.lease.metadata?.username ===
+                "string"
+                  ? activeEnvironmentLease.lease.metadata.username
+                  : undefined,
+            }
+          : {}),
+      } : { placement: providerApiPlacement };
+      const runtimeSessionResolution = resolveRuntimeSessionParamsForWorkspace({
+        agentId: agent.id,
+        previousSessionParams,
+        resolvedWorkspace: {
+          ...resolvedWorkspace,
+          cwd: executionWorkspace.cwd,
+        },
+      });
+      const runtimeSessionParams = runtimeSessionResolution.sessionParams;
+      const runtimeWorkspaceWarnings = [
+        ...resolvedWorkspace.warnings,
+        ...executionWorkspace.warnings,
+        ...(runtimeSessionResolution.warning
+          ? [runtimeSessionResolution.warning]
+          : []),
+        ...(requestedShouldReuseExisting &&
+        workspaceConfigFreshness.reasons.length > 0
+          ? [
+              `Execution workspace reuse freshness action "${workspaceConfigFreshness.action}" because ${workspaceConfigFreshness.reasons.join("; ")}.`,
+            ]
+          : []),
+        ...(resetTaskSession && sessionResetReason
+          ? [
+              taskKey
+                ? `Skipping saved session resume for task "${taskKey}" because ${sessionResetReason}.`
+                : `Skipping saved session resume because ${sessionResetReason}.`,
+            ]
+          : []),
+      ];
+      context.paperclipWorkspace = {
+        cwd: executionWorkspace.cwd,
+        source: executionWorkspace.source,
+        mode: effectiveExecutionWorkspaceMode,
+        strategy: executionWorkspace.strategy,
+        projectId: executionWorkspace.projectId,
+        workspaceId: executionWorkspace.workspaceId,
+        repoUrl: executionWorkspace.repoUrl,
+        repoRef: executionWorkspace.repoRef,
+        branchName: executionWorkspace.branchName,
+        worktreePath: executionWorkspace.worktreePath,
+        realization: workspaceRealization,
+        agentHome: await (async () => {
+          const home = resolveDefaultAgentWorkspaceDir(agent.id);
+          await fs.mkdir(home, { recursive: true });
+          return home;
+        })(),
+      };
+      context.paperclipWorkspaces = buildRunWorkspaceHints(resolvedWorkspace);
+      // Emit exactly one requested-vs-synced observability line for the referenced-project set. A run
+      // with no referenced project stays silent, so this adds no noise to the anchor-only default. The
+      // per-drop human warning already rides `runtimeWorkspaceWarnings`; this line carries the counts
+      // and the per-failure reason for a partial sync.
+      const referencedProjectObservability =
+        buildReferencedProjectRunObservability({
+          syncedProjectIds: resolvedWorkspace.runnerTaskProjectIds?.filter(id => id !== resolvedWorkspace.projectId) ?? resolvedWorkspace.additionalWorkspaces.map(
+            (additional) => additional.projectId,
+          ),
+          failures: resolvedWorkspace.referencedProjectFailures,
+        });
+      if (referencedProjectObservability.referenced_projects_requested > 0) {
+        logger.info(
+          {
+            runId: run.id,
+            companyId: agent.companyId,
+            issueId: issueRef?.id ?? null,
+            ...referencedProjectObservability,
+          },
+          "run referenced-project sync",
+        );
+      }
+      // The wake payload is built before the execution workspace is resolved, so
+      // attach the branch pin here; the shared wake-prompt renderer surfaces it as
+      // a one-time "stay on this branch" hint on non-resumed sessions.
+      if (executionWorkspace.branchName) {
+        const wakePayloadForWorkspace = parseObject(
+          context[PAPERCLIP_WAKE_PAYLOAD_KEY],
+        );
+        context[PAPERCLIP_WAKE_PAYLOAD_KEY] = {
+          ...wakePayloadForWorkspace,
+          executionWorkspace: { branchName: executionWorkspace.branchName },
+        };
+      }
+      prepareHeartbeatRuntimeServiceIntents({ hostExecutionWorkspaceConfig, context, trustPreset });
+      if (
+        !issueContext && executionWorkspace.projectId &&
+        !readNonEmptyString(context.projectId)
+      ) {
+        context.projectId = executionWorkspace.projectId;
+      }
+      const {
+        previousSessionDisplayId, runtimeSessionParamsForAdapter, runtimeForAdapter, configFreshnessResultMetadata, sessionCompaction,
+      } = await resolveHeartbeatAdapterSession({
+        agent,
+        task: { context, taskKey, issueId, continuationSummary, executionContinuation },
+        session: { runtime, taskSession, sessionCodec, explicitResumeSessionDisplayId, runtimeSessionParams, managedAiRuntime, prepared: preparedSession },
+        workspace: {
+          latestWorkspaceConfigMetadata, workspaceConfigFreshness, reusedExecutionWorkspace, resolvedWorkspaceReusePolicy,
+          persistedExecutionWorkspace, runtimeWorkspaceWarnings, requestedShouldReuseExisting, workspaceReuseRequest,
+        },
+        evaluateSessionCompaction,
+      });
 
-      if (runningAgent) {
+      const runOutput = createHeartbeatRunOutput(db, {
+        run, runId, issueId, runLogStore, identityRedactor, secretKeys,
+        appendRunEvent, appendRunEventBatch, getCurrentUserRedactionOptions,
+        assertWriterAuthority: createRunLogWriterAuthority(db, run, runOptions.nativeLeaseOwner),
+        runtimeLogSecretValues: observabilitySecretValues(observability),
+        retainedOutputSecretValues: () => createRunOutputSecretStore(db).valuesForRun(run.companyId, run.id),
+        deferNativeLogRecovery: runOptions.nativeRestartRecovery?.kind === "reattach_remote_runner",
+        signal: executionControl.controller.signal,
+      });
+      const goalCheckpointSession: {
+        current: {
+          params: Record<string, unknown>;
+          displayId: string;
+        } | null;
+      } = { current: null };
+      try {
+        const startedAt = run.startedAt ?? new Date();
+        // Overlap run-row start persistence with the Pause Durability conditional agent gate
+        // (atomic UPDATE on agents; 0 rows => abort). Settle both before throwing or cancelling
+        // so cleanup never races an in-flight write.
+        const [runStartResult, agentStartResult] = await timePreparation("execution_start", () =>
+          Promise.allSettled([
+            db
+              .update(heartbeatRuns)
+              .set({
+                startedAt,
+                sessionIdBefore:
+                  runtimeForAdapter.sessionDisplayId ?? runtimeForAdapter.sessionId,
+                contextSnapshot: context,
+                updatedAt: new Date(),
+              })
+              .where(eq(heartbeatRuns.id, run.id))
+              .returning()
+              .then((rows) => rows[0] ?? null),
+            db
+              .update(agents)
+              .set({ status: "running", updatedAt: new Date() })
+              .where(
+                and(
+                  eq(agents.id, agent.id),
+                  notInArray(agents.status, [...DIRECT_NON_INVOKABLE_STATUSES]),
+                  eq(agents.lifecycleState, "ready"),
+                ),
+              )
+              .returning()
+              .then((rows) => rows[0] ?? null),
+          ]),
+        );
+        if (runStartResult.status === "rejected") throw runStartResult.reason;
+        if (agentStartResult.status === "rejected") throw agentStartResult.reason;
+        if (runStartResult.value) run = runStartResult.value;
+        const runningAgent = agentStartResult.value;
+
+        if (!runningAgent) {
+          logger.warn(
+            { agentId: agent.id, runId: run.id, previousStatus: agent.status },
+            "execution-start aborted: agent not invokable",
+          );
+          const abortReason =
+            "Cancelled: agent not invokable at execution-start";
+          await setRunStatus(run.id, "cancelled", {
+            finishedAt: new Date(),
+            error: abortReason,
+            errorCode: "agent_not_invokable",
+            ...(agent
+              ? {
+                  resultJson: mergeRunStopMetadataForAgent(agent, "cancelled", {
+                    resultJson: parseObject(run.resultJson),
+                    errorCode: "agent_not_invokable",
+                    errorMessage: abortReason,
+                  }),
+                }
+              : {}),
+          });
+          await setWakeupStatus(run.wakeupRequestId, "cancelled", {
+            finishedAt: new Date(),
+            error: abortReason,
+          });
+          await releaseIssueExecutionAndPromote(run);
+          return;
+        }
+
         publishLiveEvent({
           companyId: runningAgent.companyId,
           type: "agent.status",
@@ -1303,1098 +4047,1185 @@ export function heartbeatService(db: Db) {
             outcome: "running",
           },
         });
-      }
 
-      const currentRun = run;
-      await appendRunEvent(currentRun, seq++, {
-        eventType: "lifecycle",
-        stream: "system",
-        level: "info",
-        message: "run started",
-      });
-
-      handle = await runLogStore.begin({
-        companyId: run.companyId,
-        agentId: run.agentId,
-        runId,
-      });
-
-      await db
-        .update(heartbeatRuns)
-        .set({
-          logStore: handle.store,
-          logRef: handle.logRef,
-          updatedAt: new Date(),
-        })
-        .where(eq(heartbeatRuns.id, runId));
-
-      const onLog = async (stream: "stdout" | "stderr", chunk: string) => {
-        const sanitizedChunk = redactCurrentUserText(chunk);
-        if (stream === "stdout") stdoutExcerpt = appendExcerpt(stdoutExcerpt, sanitizedChunk);
-        if (stream === "stderr") stderrExcerpt = appendExcerpt(stderrExcerpt, sanitizedChunk);
-        const ts = new Date().toISOString();
-
-        if (handle) {
-          await runLogStore.append(handle, {
-            stream,
-            chunk: sanitizedChunk,
-            ts,
-          });
-        }
-
-        const payloadChunk =
-          sanitizedChunk.length > MAX_LIVE_LOG_CHUNK_BYTES
-            ? sanitizedChunk.slice(sanitizedChunk.length - MAX_LIVE_LOG_CHUNK_BYTES)
-            : sanitizedChunk;
-
-        publishLiveEvent({
-          companyId: run.companyId,
-          type: "heartbeat.run.log",
-          payload: {
-            runId: run.id,
-            agentId: run.agentId,
-            ts,
-            stream,
-            chunk: payloadChunk,
-            truncated: payloadChunk.length !== sanitizedChunk.length,
-          },
-        });
-      };
-      for (const warning of runtimeWorkspaceWarnings) {
-        await onLog("stderr", `[paperclip] ${warning}\n`);
-      }
-      const adapterEnv = Object.fromEntries(
-        Object.entries(parseObject(resolvedConfig.env)).filter(
-          (entry): entry is [string, string] => typeof entry[0] === "string" && typeof entry[1] === "string",
-        ),
-      );
-      const runtimeServices = await ensureRuntimeServicesForRun({
-        db,
-        runId: run.id,
-        agent: {
-          id: agent.id,
-          name: agent.name,
-          companyId: agent.companyId,
-        },
-        issue: issueRef,
-        workspace: executionWorkspace,
-        config: resolvedConfig,
-        adapterEnv,
-        onLog,
-      });
-      if (runtimeServices.length > 0) {
-        context.paperclipRuntimeServices = runtimeServices;
-        context.paperclipRuntimePrimaryUrl =
-          runtimeServices.find((service) => readNonEmptyString(service.url))?.url ?? null;
-        await db
-          .update(heartbeatRuns)
-          .set({
-            contextSnapshot: context,
-            updatedAt: new Date(),
-          })
-          .where(eq(heartbeatRuns.id, run.id));
-      }
-      if (issueId && (executionWorkspace.created || runtimeServices.some((service) => !service.reused))) {
-        try {
-          await issuesSvc.addComment(
-            issueId,
-            buildWorkspaceReadyComment({
-              workspace: executionWorkspace,
-              runtimeServices,
-            }),
-            { agentId: agent.id },
-          );
-        } catch (err) {
-          await onLog(
-            "stderr",
-            `[paperclip] Failed to post workspace-ready comment: ${err instanceof Error ? err.message : String(err)}\n`,
-          );
-        }
-      }
-      const onAdapterMeta = async (meta: AdapterInvocationMeta) => {
-        if (meta.env && secretKeys.size > 0) {
-          for (const key of secretKeys) {
-            if (key in meta.env) meta.env[key] = "***REDACTED***";
-          }
-        }
-        await appendRunEvent(currentRun, seq++, {
-          eventType: "adapter.invoke",
-          stream: "system",
-          level: "info",
-          message: "adapter invocation",
-          payload: meta as unknown as Record<string, unknown>,
-        });
-      };
-
-      const adapter = getServerAdapter(agent.adapterType);
-      const authToken = adapter.supportsLocalAgentJwt
-        ? createLocalAgentJwt(agent.id, agent.companyId, agent.adapterType, run.id)
-        : null;
-      if (adapter.supportsLocalAgentJwt && !authToken) {
-        logger.warn(
-          {
-            companyId: agent.companyId,
-            agentId: agent.id,
-            runId: run.id,
-            adapterType: agent.adapterType,
-          },
-          "local agent jwt secret missing or invalid; running without injected PAPERCLIP_API_KEY",
+        const currentRun = run;
+        const adapterEnv = Object.fromEntries(
+          Object.entries(parseObject(runtimeConfig.env)).filter(
+            (entry): entry is [string, string] =>
+              typeof entry[0] === "string" && typeof entry[1] === "string",
+          ),
         );
-      }
-      const adapterResult = await adapter.execute({
-        runId: run.id,
-        agent,
-        runtime: runtimeForAdapter,
-        config: resolvedConfig,
-        context,
-        onLog,
-        onMeta: onAdapterMeta,
-        authToken: authToken ?? undefined,
-      });
-      const adapterManagedRuntimeServices = adapterResult.runtimeServices
-        ? await persistAdapterManagedRuntimeServices({
-            db,
+        const adapter = getServerAdapter(agent.adapterType);
+        const durableGoalControlRun =
+          readNonEmptyString(context.goalControlRequestId) !== null ||
+          context.resumeSessionGoalHeartbeat === true;
+        // Compaction resumes a runner session; a direct adapter would run it as a prompt.
+        if (isContextCompactionRun(context) && agent.adapterType !== "paperclip_runner") {
+          throw new Error("context_compaction_requires_paperclip_runner");
+        }
+        // Goals must use the selected durable runner, never silently convert a
+        // direct adapter or let an old goal-control wake become a normal prompt.
+        if (durableGoalControlRun && agent.adapterType !== "paperclip_runner") {
+          const requestId = readNonEmptyString(context.goalControlRequestId);
+          if (issueRef && requestId) {
+            await failRunnerGoalAction(
+              db,
+              {
+                companyId: run.companyId,
+                issueId: issueRef.id,
+                agentId: agent.id,
+                adapterType: agent.adapterType,
+              },
+              requestId,
+              "direct_adapter_goal_controller_unavailable",
+            );
+          }
+          throw new Error("direct_adapter_goal_controller_unavailable");
+        }
+        // Runtime selection is immutable once persisted so already-native runs keep their recovery path.
+        const nativeRuntimeResolution = resolveHeartbeatNativeRuntimeMode({
+          persisted: run,
+          enabled: true,
+          museEnabled: resolvedInstanceSettings.experimental.enableMuse === true,
+          grokEnabled: resolvedInstanceSettings.experimental.enableGrokBot === true,
+          dotEnabled: resolvedInstanceSettings.experimental.enableOpenAiDot === true,
+          runtimeConfig: agent.runtimeConfig,
+          adapterConfig: agent.adapterConfig,
+          agent: {
+            id: agent.id,
+            companyId: agent.companyId,
+            status: runningAgent.status,
             adapterType: agent.adapterType,
-            runId: run.id,
-            agent: {
-              id: agent.id,
-              name: agent.name,
-              companyId: agent.companyId,
+          },
+          issue: issueRef,
+          target: executionTarget,
+          workspaceId: persistedExecutionWorkspace?.id ?? null,
+        });
+        const hasInstructionFilesystem = nativeRuntimeResolution.kind !== "native"
+          ? adapter.supportsInstructionsBundle === true
+          : nativeRuntimeHasInstructionFilesystem(nativeRuntimeResolution.profile.backend);
+        const runStartWavePromise = Promise.allSettled([
+          timePreparation("execution_start", () => appendRunEvent(currentRun, {
+            eventType: "lifecycle",
+            stream: "system",
+            level: "info",
+            message: "run started",
+          })),
+          timePreparation("run_output", () => runOutput.begin(currentRun)),
+          timePreparation("workspace_validation", () => assertGitSensitiveAdapterWorkspaceValid({
+            adapterType: agent.adapterType,
+            agentId: agent.id,
+            issue: issueRef
+              ? {
+                  id: issueRef.id,
+                  identifier: issueRef.identifier,
+                  projectId: issueRef.projectId,
+                  projectWorkspaceId: issueRef.projectWorkspaceId,
+                }
+              : null,
+            resolvedWorkspace,
+            executionWorkspace,
+            persistedExecutionWorkspace,
+            executionTarget,
+            environmentDriver: selectedEnvironment?.driver ?? "provider_api",
+            leaseMetadata: activeEnvironmentLease?.lease.metadata ?? {},
+          })),
+        ]);
+        let settledRunStartOutput: Awaited<ReturnType<typeof runOutput.begin>> | null = null;
+        let runStartFinalizedPromise: Promise<Awaited<ReturnType<typeof runOutput.begin>>> | null = null;
+        const ensureRunStartReady = () =>
+          (runStartFinalizedPromise ??= (async () => {
+            const [runStartedEventResult, runOutputBeginResult, workspaceValidationResult] = await runStartWavePromise;
+            if (runStartedEventResult.status === "rejected") throw runStartedEventResult.reason;
+            if (runOutputBeginResult.status === "rejected") throw runOutputBeginResult.reason;
+            const output = runOutputBeginResult.value;
+            if (runScopedMentionedSkillKeys.length > 0) {
+              await output.onLog(
+                "stdout",
+                `[paperclip] Enabled run-scoped skills from issue mentions: ${runScopedMentionedSkillKeys.join(", ")}\n`,
+              );
+            }
+            for (const warning of runtimeWorkspaceWarnings) {
+              const logEntry = formatRuntimeWorkspaceWarningLog(warning);
+              await output.onLog(logEntry.stream, logEntry.chunk);
+            }
+            if (workspaceValidationResult.status === "rejected") throw workspaceValidationResult.reason;
+            settledRunStartOutput = output;
+            return output;
+          })());
+        const canOverlapRunStartWithRuntimeSelection =
+          nativeRuntimeResolution.kind === "native" &&
+          runScopedMentionedSkillKeys.length === 0 &&
+          runtimeWorkspaceWarnings.length === 0 &&
+          Object.keys(parseObject(hostExecutionWorkspaceConfig.workspaceRuntime)).length === 0;
+        const runRuntimeSelection = (
+          overrides: Pick<
+            Parameters<typeof prepareAndSelectHeartbeatRuntime>[1],
+            "onAdapterEvent" | "beforeRuntimeSelectionCommit"
+          >,
+        ) =>
+          prepareAndSelectHeartbeatRuntime(db, {
+            run,
+            agent,
+            nativeRuntimeResolution,
+            task: {
+              issueRef,
+              issueContext,
+              context,
+              executionContinuation,
+              safeWakeComments,
+              safeWakeCommentContext,
+              paperclipWakePayload,
+              acceptedPlanContinuationWake,
             },
-            issue: issueRef,
-            workspace: executionWorkspace,
-            reports: adapterResult.runtimeServices,
-          })
-        : [];
-      if (adapterManagedRuntimeServices.length > 0) {
-        const combinedRuntimeServices = [
-          ...runtimeServices,
-          ...adapterManagedRuntimeServices,
-        ];
-        context.paperclipRuntimeServices = combinedRuntimeServices;
-        context.paperclipRuntimePrimaryUrl =
-          combinedRuntimeServices.find((service) => readNonEmptyString(service.url))?.url ?? null;
-        await db
-          .update(heartbeatRuns)
-          .set({
-            contextSnapshot: context,
-            updatedAt: new Date(),
-          })
-          .where(eq(heartbeatRuns.id, run.id));
-        if (issueId) {
+            session: {
+              persistedNativeExecutionInput,
+              persistedRunnerProfile,
+              taskResumeSessionId: preparedSession.taskResumeSessionId,
+              isFailedChatRunRetry,
+              getFreshSessionHandoff,
+            },
+            workspace: {
+              persistedExecutionWorkspace,
+              executionWorkspace,
+              executionTarget,
+              activeEnvironmentLease,
+              isDotRun,
+              projectRepositoryPaths,
+              onCheckpoint: async (metrics) => {
+                await appendRunEvent(run, { eventType: "lifecycle", stream: "system", level: "info",
+                  message: "workspace_checkpoint", payload: { phase: "workspace_checkpoint", ...metrics } });
+              },
+              onPhase: async (name, work) => {
+                if (isWorkspaceSyncDetailPhase(name)) return measureWorkspaceSyncPhase(name, work);
+                const started = Date.now();
+                try { return await measureWorkspaceSyncPhase(name, work); }
+                finally { await measureRunPhase("workspace_sync.progress", () => appendRunEvent(run, { eventType: "lifecycle", stream: "system", level: "info",
+                  message: name, payload: { phase: name, durationMs: Date.now() - started } })); }
+              },
+            },
+            config: {
+              runtimeConfig,
+              runtimeSkillEntries,
+              runScopedMentionedSkillKeys,
+              configuredSecretNames: configuredSecretEnvironment(
+                configuredEnvironmentProjection(configuredTaskEnvironment, secretKeys),
+              ).map(secret => secret.name),
+              instructionCopy: preparedInstructions.instructionCopy,
+              agentIdentity,
+              issueAssigneeOverrides,
+              resolvedConfig,
+              managedAiRuntime,
+              codeModeEnabled: context.paperclipCodeModeEnabled === true,
+              interactiveDecisionViewsEnabled: context.paperclipInteractiveDecisionViewsEnabled === true,
+              installableRoutinesEnabled: context.paperclipInstallableRoutinesEnabled === true,
+            },
+            recovery: runOptions,
+            trace: { providerTraceRequested, providerTraceCapture },
+            issuesSvc,
+            runtimeEnv,
+            beforeNativeRuntimeSelection: options.beforeNativeRuntimeSelection,
+            ...overrides,
+            onNativeLifecycleSelected: (telemetry) => {
+              nativeLifecycleTelemetryForRun = telemetry;
+            },
+            onProviderResourceDisposition: (disposition) => {
+              providerResourceDispositionForRun = disposition;
+            },
+            onNativeOwnershipHeld: () => {
+              nativeOwnershipHeld = true;
+            },
+            stopControllerLease: () => controllerLease.stop(),
+          }, {
+            measure: timePreparation,
+            prepareInstructions: async nativeLifecyclePolicy => {
+              runtimeConfig = await prepareWithAgentDirectoryDeferral(() => preparedInstructions.prepare({ runtimeConfig, nativeRuntimeResolution, hasInstructionFilesystem, nativeLifecyclePolicy }),
+                { waitMs: runOptions.nativeRestartRecovery ? REATTACH_AGENT_DIRECTORY_WAIT_MS : 0 });
+              return { runtimeConfig, instructionCopy: preparedInstructions.instructionCopy };
+            },
+          });
+        let runtimeServices: Awaited<ReturnType<typeof startHeartbeatRuntimeServices>>;
+        let runtimeSelection: Awaited<ReturnType<typeof prepareAndSelectHeartbeatRuntime>>;
+        if (canOverlapRunStartWithRuntimeSelection) {
           try {
-            await issuesSvc.addComment(
-              issueId,
-              buildWorkspaceReadyComment({
-                workspace: executionWorkspace,
-                runtimeServices: adapterManagedRuntimeServices,
-              }),
-              { agentId: agent.id },
-            );
-          } catch (err) {
-            await onLog(
-              "stderr",
-              `[paperclip] Failed to post adapter-managed runtime comment: ${err instanceof Error ? err.message : String(err)}\n`,
-            );
-          }
-        }
-      }
-      const nextSessionState = resolveNextSessionState({
-        codec: sessionCodec,
-        adapterResult,
-        previousParams: previousSessionParams,
-        previousDisplayId: runtimeForAdapter.sessionDisplayId,
-        previousLegacySessionId: runtimeForAdapter.sessionId,
-      });
-
-      let outcome: "succeeded" | "failed" | "cancelled" | "timed_out";
-      const latestRun = await getRun(run.id);
-      if (latestRun?.status === "cancelled") {
-        outcome = "cancelled";
-      } else if (adapterResult.timedOut) {
-        outcome = "timed_out";
-      } else if ((adapterResult.exitCode ?? 0) === 0 && !adapterResult.errorMessage) {
-        outcome = "succeeded";
-      } else {
-        outcome = "failed";
-      }
-
-      let logSummary: { bytes: number; sha256?: string; compressed: boolean } | null = null;
-      if (handle) {
-        logSummary = await runLogStore.finalize(handle);
-      }
-
-      const status =
-        outcome === "succeeded"
-          ? "succeeded"
-          : outcome === "cancelled"
-            ? "cancelled"
-            : outcome === "timed_out"
-              ? "timed_out"
-              : "failed";
-
-      const usageJson =
-        adapterResult.usage || adapterResult.costUsd != null
-          ? ({
-              ...(adapterResult.usage ?? {}),
-              ...(adapterResult.costUsd != null ? { costUsd: adapterResult.costUsd } : {}),
-              ...(adapterResult.billingType ? { billingType: adapterResult.billingType } : {}),
-            } as Record<string, unknown>)
-          : null;
-
-      await setRunStatus(run.id, status, {
-        finishedAt: new Date(),
-        error:
-          outcome === "succeeded"
-            ? null
-            : redactCurrentUserText(
-                adapterResult.errorMessage ?? (outcome === "timed_out" ? "Timed out" : "Adapter failed"),
-              ),
-        errorCode:
-          outcome === "timed_out"
-            ? "timeout"
-            : outcome === "cancelled"
-              ? "cancelled"
-              : outcome === "failed"
-                ? (adapterResult.errorCode ?? "adapter_failed")
-                : null,
-        exitCode: adapterResult.exitCode,
-        signal: adapterResult.signal,
-        usageJson,
-        resultJson: adapterResult.resultJson ?? null,
-        sessionIdAfter: nextSessionState.displayId ?? nextSessionState.legacySessionId,
-        stdoutExcerpt,
-        stderrExcerpt,
-        logBytes: logSummary?.bytes,
-        logSha256: logSummary?.sha256,
-        logCompressed: logSummary?.compressed ?? false,
-      });
-
-      await setWakeupStatus(run.wakeupRequestId, outcome === "succeeded" ? "completed" : status, {
-        finishedAt: new Date(),
-        error: adapterResult.errorMessage ?? null,
-      });
-
-      const finalizedRun = await getRun(run.id);
-      if (finalizedRun) {
-        await appendRunEvent(finalizedRun, seq++, {
-          eventType: "lifecycle",
-          stream: "system",
-          level: outcome === "succeeded" ? "info" : "error",
-          message: `run ${outcome}`,
-          payload: {
-            status,
-            exitCode: adapterResult.exitCode,
-          },
-        });
-        await releaseIssueExecutionAndPromote(finalizedRun);
-      }
-
-      if (finalizedRun) {
-        await updateRuntimeState(agent, finalizedRun, adapterResult, {
-          legacySessionId: nextSessionState.legacySessionId,
-        });
-        if (taskKey) {
-          if (adapterResult.clearSession || (!nextSessionState.params && !nextSessionState.displayId)) {
-            await clearTaskSessions(agent.companyId, agent.id, {
-              taskKey,
-              adapterType: agent.adapterType,
+            runtimeSelection = await runRuntimeSelection({
+              beforeRuntimeSelectionCommit: async () => {
+                await ensureRunStartReady();
+              },
+              onAdapterEvent: async (event) => {
+                const output = settledRunStartOutput ?? await ensureRunStartReady();
+                return output.onAdapterEvent(event);
+              },
             });
-          } else {
-            await upsertTaskSession({
-              companyId: agent.companyId,
-              agentId: agent.id,
-              adapterType: agent.adapterType,
-              taskKey,
-              sessionParamsJson: nextSessionState.params,
-              sessionDisplayId: nextSessionState.displayId,
-              lastRunId: finalizedRun.id,
-              lastError: outcome === "succeeded" ? null : (adapterResult.errorMessage ?? "run_failed"),
-            });
+          } catch (error) {
+            await runStartWavePromise;
+            throw error;
           }
-        }
-      }
-      await finalizeAgentStatus(agent.id, outcome);
-    } catch (err) {
-      const message = redactCurrentUserText(err instanceof Error ? err.message : "Unknown adapter failure");
-      logger.error({ err, runId }, "heartbeat execution failed");
-
-      let logSummary: { bytes: number; sha256?: string; compressed: boolean } | null = null;
-      if (handle) {
-        try {
-          logSummary = await runLogStore.finalize(handle);
-        } catch (finalizeErr) {
-          logger.warn({ err: finalizeErr, runId }, "failed to finalize run log after error");
-        }
-      }
-
-      const failedRun = await setRunStatus(run.id, "failed", {
-        error: message,
-        errorCode: "adapter_failed",
-        finishedAt: new Date(),
-        stdoutExcerpt,
-        stderrExcerpt,
-        logBytes: logSummary?.bytes,
-        logSha256: logSummary?.sha256,
-        logCompressed: logSummary?.compressed ?? false,
-      });
-      await setWakeupStatus(run.wakeupRequestId, "failed", {
-        finishedAt: new Date(),
-        error: message,
-      });
-
-      if (failedRun) {
-        await appendRunEvent(failedRun, seq++, {
-          eventType: "error",
-          stream: "system",
-          level: "error",
-          message,
-        });
-        await releaseIssueExecutionAndPromote(failedRun);
-
-        await updateRuntimeState(agent, failedRun, {
-          exitCode: null,
-          signal: null,
-          timedOut: false,
-          errorMessage: message,
-        }, {
-          legacySessionId: runtimeForAdapter.sessionId,
-        });
-
-        if (taskKey && (previousSessionParams || previousSessionDisplayId || taskSession)) {
-          await upsertTaskSession({
-            companyId: agent.companyId,
-            agentId: agent.id,
-            adapterType: agent.adapterType,
-            taskKey,
-            sessionParamsJson: previousSessionParams,
-            sessionDisplayId: previousSessionDisplayId,
-            lastRunId: failedRun.id,
-            lastError: message,
+          const readyOutput = await ensureRunStartReady();
+          runtimeServices = await timePreparation("runtime_services", () => startHeartbeatRuntimeServices(db, {
+            run, agent, issueId, issueRef, executionWorkspace, context, issuesSvc, onLog: readyOutput.onLog,
+            persistedExecutionWorkspace, hostExecutionWorkspaceConfig, skipHostProvision, adapterEnv, workspaceOperationRecorder,
+          }));
+        } else {
+          const readyOutput = await ensureRunStartReady();
+          runtimeServices = await timePreparation("runtime_services", () => startHeartbeatRuntimeServices(db, {
+            run, agent, issueId, issueRef, executionWorkspace, context, issuesSvc, onLog: readyOutput.onLog,
+            persistedExecutionWorkspace, hostExecutionWorkspaceConfig, skipHostProvision, adapterEnv, workspaceOperationRecorder,
+          }));
+          runtimeSelection = await runRuntimeSelection({
+            onAdapterEvent: readyOutput.onAdapterEvent,
           });
         }
-      }
-
-      await finalizeAgentStatus(agent.id, "failed");
-    } finally {
-      await releaseRuntimeServicesForRun(run.id);
-      await startNextQueuedRunForAgent(agent.id);
-    }
-  }
-
-  async function releaseIssueExecutionAndPromote(run: typeof heartbeatRuns.$inferSelect) {
-    const promotedRun = await db.transaction(async (tx) => {
-      await tx.execute(
-        sql`select id from issues where company_id = ${run.companyId} and execution_run_id = ${run.id} for update`,
-      );
-
-      const issue = await tx
-        .select({
-          id: issues.id,
-          companyId: issues.companyId,
-        })
-        .from(issues)
-        .where(and(eq(issues.companyId, run.companyId), eq(issues.executionRunId, run.id)))
-        .then((rows) => rows[0] ?? null);
-
-      if (!issue) return;
-
-      await tx
-        .update(issues)
-        .set({
-          executionRunId: null,
-          executionAgentNameKey: null,
-          executionLockedAt: null,
-          updatedAt: new Date(),
-        })
-        .where(eq(issues.id, issue.id));
-
-      while (true) {
-        const deferred = await tx
-          .select()
-          .from(agentWakeupRequests)
-          .where(
-            and(
-              eq(agentWakeupRequests.companyId, issue.companyId),
-              eq(agentWakeupRequests.status, "deferred_issue_execution"),
-              sql`${agentWakeupRequests.payload} ->> 'issueId' = ${issue.id}`,
-            ),
-          )
-          .orderBy(asc(agentWakeupRequests.requestedAt))
-          .limit(1)
-          .then((rows) => rows[0] ?? null);
-
-        if (!deferred) return null;
-
-        const deferredAgent = await tx
-          .select()
-          .from(agents)
-          .where(eq(agents.id, deferred.agentId))
-          .then((rows) => rows[0] ?? null);
-
+        const { currentUserRedactionOptions, appendIdentityRedactedLog, onLog, onPersistedNativeLog, onAdapterMeta, onAdapterEvent, onAdapterEventBatch } =
+          settledRunStartOutput!;
+        if (!runtimeSelection.selected) return;
+        const { nativeExecution, nativeRunnerInstanceId, brandNewNativeSession, getNativeFreshSessionHandoff } = runtimeSelection;
         if (
-          !deferredAgent ||
-          deferredAgent.companyId !== issue.companyId ||
-          deferredAgent.status === "paused" ||
-          deferredAgent.status === "terminated" ||
-          deferredAgent.status === "pending_approval"
+          nativeExecution &&
+          usesLiveApps(nativeExecution) &&
+          !readNativeReviewAssignmentContext(context) &&
+          nativeExecution.task.workMode !== "skill_test" &&
+          !runOptions.nativeRestartRecovery
         ) {
-          await tx
-            .update(agentWakeupRequests)
-            .set({
-              status: "failed",
-              finishedAt: new Date(),
-              error: "Deferred wake could not be promoted: agent is not invokable",
-              updatedAt: new Date(),
-            })
-            .where(eq(agentWakeupRequests.id, deferred.id));
-          continue;
+          prefetchLiveAppsForRun(run.id, db, nativeExecution);
         }
-
-        const deferredPayload = parseObject(deferred.payload);
-        const deferredContextSeed = parseObject(deferredPayload[DEFERRED_WAKE_CONTEXT_KEY]);
-        const promotedContextSeed: Record<string, unknown> = { ...deferredContextSeed };
-        const promotedReason = readNonEmptyString(deferred.reason) ?? "issue_execution_promoted";
-        const promotedSource =
-          (readNonEmptyString(deferred.source) as WakeupOptions["source"]) ?? "automation";
-        const promotedTriggerDetail =
-          (readNonEmptyString(deferred.triggerDetail) as WakeupOptions["triggerDetail"]) ?? null;
-        const promotedPayload = deferredPayload;
-        delete promotedPayload[DEFERRED_WAKE_CONTEXT_KEY];
-
-        const {
-          contextSnapshot: promotedContextSnapshot,
-          taskKey: promotedTaskKey,
-        } = enrichWakeContextSnapshot({
-          contextSnapshot: promotedContextSeed,
-          reason: promotedReason,
-          source: promotedSource,
-          triggerDetail: promotedTriggerDetail,
-          payload: promotedPayload,
-        });
-
-        const sessionBefore = await resolveSessionBeforeForWakeup(deferredAgent, promotedTaskKey);
-        const now = new Date();
-        const newRun = await tx
-          .insert(heartbeatRuns)
-          .values({
-            companyId: deferredAgent.companyId,
-            agentId: deferredAgent.id,
-            invocationSource: promotedSource,
-            triggerDetail: promotedTriggerDetail,
-            status: "queued",
-            wakeupRequestId: deferred.id,
-            contextSnapshot: promotedContextSnapshot,
-            sessionIdBefore: sessionBefore,
-          })
-          .returning()
-          .then((rows) => rows[0]);
-
-        await tx
-          .update(agentWakeupRequests)
-          .set({
-            status: "queued",
-            reason: "issue_execution_promoted",
-            runId: newRun.id,
-            claimedAt: null,
-            finishedAt: null,
-            error: null,
-            updatedAt: now,
-          })
-          .where(eq(agentWakeupRequests.id, deferred.id));
-
-        await tx
-          .update(issues)
-          .set({
-            executionRunId: newRun.id,
-            executionAgentNameKey: normalizeAgentNameKey(deferredAgent.name),
-            executionLockedAt: now,
-            updatedAt: now,
-          })
-          .where(eq(issues.id, issue.id));
-
-        return newRun;
-      }
-    });
-
-    if (!promotedRun) return;
-
-    publishLiveEvent({
-      companyId: promotedRun.companyId,
-      type: "heartbeat.run.queued",
-      payload: {
-        runId: promotedRun.id,
-        agentId: promotedRun.agentId,
-        invocationSource: promotedRun.invocationSource,
-        triggerDetail: promotedRun.triggerDetail,
-        wakeupRequestId: promotedRun.wakeupRequestId,
-      },
-    });
-
-    await startNextQueuedRunForAgent(promotedRun.agentId);
-  }
-
-  async function enqueueWakeup(agentId: string, opts: WakeupOptions = {}) {
-    const source = opts.source ?? "on_demand";
-    const triggerDetail = opts.triggerDetail ?? null;
-    const contextSnapshot: Record<string, unknown> = { ...(opts.contextSnapshot ?? {}) };
-    const reason = opts.reason ?? null;
-    const payload = opts.payload ?? null;
-    const {
-      contextSnapshot: enrichedContextSnapshot,
-      issueIdFromPayload,
-      taskKey,
-      wakeCommentId,
-    } = enrichWakeContextSnapshot({
-      contextSnapshot,
-      reason,
-      source,
-      triggerDetail,
-      payload,
-    });
-    const issueId = readNonEmptyString(enrichedContextSnapshot.issueId) ?? issueIdFromPayload;
-
-    const agent = await getAgent(agentId);
-    if (!agent) throw notFound("Agent not found");
-
-    if (
-      agent.status === "paused" ||
-      agent.status === "terminated" ||
-      agent.status === "pending_approval"
-    ) {
-      throw conflict("Agent is not invokable in its current state", { status: agent.status });
-    }
-
-    const policy = parseHeartbeatPolicy(agent);
-    const writeSkippedRequest = async (reason: string) => {
-      await db.insert(agentWakeupRequests).values({
-        companyId: agent.companyId,
-        agentId,
-        source,
-        triggerDetail,
-        reason,
-        payload,
-        status: "skipped",
-        requestedByActorType: opts.requestedByActorType ?? null,
-        requestedByActorId: opts.requestedByActorId ?? null,
-        idempotencyKey: opts.idempotencyKey ?? null,
-        finishedAt: new Date(),
-      });
-    };
-
-    if (source === "timer" && !policy.enabled) {
-      await writeSkippedRequest("heartbeat.disabled");
-      return null;
-    }
-    if (source !== "timer" && !policy.wakeOnDemand) {
-      await writeSkippedRequest("heartbeat.wakeOnDemand.disabled");
-      return null;
-    }
-
-    const bypassIssueExecutionLock =
-      reason === "issue_comment_mentioned" ||
-      readNonEmptyString(enrichedContextSnapshot.wakeReason) === "issue_comment_mentioned";
-
-    if (issueId && !bypassIssueExecutionLock) {
-      const agentNameKey = normalizeAgentNameKey(agent.name);
-      const sessionBefore = await resolveSessionBeforeForWakeup(agent, taskKey);
-
-      const outcome = await db.transaction(async (tx) => {
-        await tx.execute(
-          sql`select id from issues where id = ${issueId} and company_id = ${agent.companyId} for update`,
-        );
-
-        const issue = await tx
-          .select({
-            id: issues.id,
-            companyId: issues.companyId,
-            executionRunId: issues.executionRunId,
-            executionAgentNameKey: issues.executionAgentNameKey,
-          })
-          .from(issues)
-          .where(and(eq(issues.id, issueId), eq(issues.companyId, agent.companyId)))
-          .then((rows) => rows[0] ?? null);
-
-        if (!issue) {
-          await tx.insert(agentWakeupRequests).values({
-            companyId: agent.companyId,
-            agentId,
-            source,
-            triggerDetail,
-            reason: "issue_execution_issue_not_found",
-            payload,
-            status: "skipped",
-            requestedByActorType: opts.requestedByActorType ?? null,
-            requestedByActorId: opts.requestedByActorId ?? null,
-            idempotencyKey: opts.idempotencyKey ?? null,
-            finishedAt: new Date(),
-          });
-          return { kind: "skipped" as const };
-        }
-
-        let activeExecutionRun = issue.executionRunId
-          ? await tx
-            .select()
-            .from(heartbeatRuns)
-            .where(eq(heartbeatRuns.id, issue.executionRunId))
-            .then((rows) => rows[0] ?? null)
-          : null;
-
-        if (activeExecutionRun && activeExecutionRun.status !== "queued" && activeExecutionRun.status !== "running") {
-          activeExecutionRun = null;
-        }
-
-        if (!activeExecutionRun && issue.executionRunId) {
-          await tx
-            .update(issues)
-            .set({
-              executionRunId: null,
-              executionAgentNameKey: null,
-              executionLockedAt: null,
-              updatedAt: new Date(),
-            })
-            .where(eq(issues.id, issue.id));
-        }
-
-        if (!activeExecutionRun) {
-          const legacyRun = await tx
-            .select()
-            .from(heartbeatRuns)
-            .where(
-              and(
-                eq(heartbeatRuns.companyId, issue.companyId),
-                inArray(heartbeatRuns.status, ["queued", "running"]),
-                sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issue.id}`,
-              ),
-            )
-            .orderBy(
-              sql`case when ${heartbeatRuns.status} = 'running' then 0 else 1 end`,
-              asc(heartbeatRuns.createdAt),
-            )
-            .limit(1)
-            .then((rows) => rows[0] ?? null);
-
-          if (legacyRun) {
-            activeExecutionRun = legacyRun;
-            const legacyAgent = await tx
-              .select({ name: agents.name })
-              .from(agents)
-              .where(eq(agents.id, legacyRun.agentId))
-              .then((rows) => rows[0] ?? null);
-            await tx
-              .update(issues)
-              .set({
-                executionRunId: legacyRun.id,
-                executionAgentNameKey: normalizeAgentNameKey(legacyAgent?.name),
-                executionLockedAt: new Date(),
-                updatedAt: new Date(),
-              })
-              .where(eq(issues.id, issue.id));
-          }
-        }
-
-        if (activeExecutionRun) {
-          const executionAgent = await tx
-            .select({ name: agents.name })
-            .from(agents)
-            .where(eq(agents.id, activeExecutionRun.agentId))
-            .then((rows) => rows[0] ?? null);
-          const executionAgentNameKey =
-            normalizeAgentNameKey(issue.executionAgentNameKey) ??
-            normalizeAgentNameKey(executionAgent?.name);
-          const isSameExecutionAgent =
-            Boolean(executionAgentNameKey) && executionAgentNameKey === agentNameKey;
-          const shouldQueueFollowupForCommentWake =
-            Boolean(wakeCommentId) &&
-            activeExecutionRun.status === "running" &&
-            isSameExecutionAgent;
-
-          if (isSameExecutionAgent && !shouldQueueFollowupForCommentWake) {
-            const mergedContextSnapshot = mergeCoalescedContextSnapshot(
-              activeExecutionRun.contextSnapshot,
-              enrichedContextSnapshot,
-            );
-            const mergedRun = await tx
-              .update(heartbeatRuns)
-              .set({
-                contextSnapshot: mergedContextSnapshot,
-                updatedAt: new Date(),
-              })
-              .where(eq(heartbeatRuns.id, activeExecutionRun.id))
-              .returning()
-              .then((rows) => rows[0] ?? activeExecutionRun);
-
-            await tx.insert(agentWakeupRequests).values({
-              companyId: agent.companyId,
-              agentId,
-              source,
-              triggerDetail,
-              reason: "issue_execution_same_name",
-              payload,
-              status: "coalesced",
-              coalescedCount: 1,
-              requestedByActorType: opts.requestedByActorType ?? null,
-              requestedByActorId: opts.requestedByActorId ?? null,
-              idempotencyKey: opts.idempotencyKey ?? null,
-              runId: mergedRun.id,
-              finishedAt: new Date(),
-            });
-
-            return { kind: "coalesced" as const, run: mergedRun };
-          }
-
-          const deferredPayload = {
-            ...(payload ?? {}),
+        nativeWorkspaceSync = runtimeSelection.nativeWorkspaceSync;
+        const execution = await measureRunPhase("execution.runtime", () => executeHeartbeatRuntime(db, {
+          run, agent, options,
+          task: {
+            issueRef,
+            issueContext,
+            context,
             issueId,
-            [DEFERRED_WAKE_CONTEXT_KEY]: enrichedContextSnapshot,
-          };
-
-          const existingDeferred = await tx
-            .select()
-            .from(agentWakeupRequests)
-            .where(
-              and(
-                eq(agentWakeupRequests.companyId, agent.companyId),
-                eq(agentWakeupRequests.agentId, agentId),
-                eq(agentWakeupRequests.status, "deferred_issue_execution"),
-                sql`${agentWakeupRequests.payload} ->> 'issueId' = ${issue.id}`,
-              ),
-            )
-            .orderBy(asc(agentWakeupRequests.requestedAt))
+            taskKey,
+            executionContinuation,
+          },
+          runtime: {
+            nativeRuntimeResolution,
+            nativeExecution,
+            nativeRunnerInstanceId,
+            brandNewNativeSession,
+            adapter,
+            runtimeForAdapter,
+            getNativeFreshSessionHandoff,
+            pluginTaskDescription: runtimeSelection.pluginTaskDescription,
+            toolRefreshOnResume: runtimeSelection.toolRefreshOnResume,
+            getFreshSessionHandoff,
+            runOptions,
+          },
+          workspace: {
+            persistedExecutionWorkspace,
+            executionWorkspace,
+            executionTarget,
+            workspaceOperationRecorder,
+            nativeWorkspaceSync,
+            workspaceRestoreSource,
+            remoteExecution,
+          },
+          config: {
+            runtimeConfig,
+            resolvedConfig,
+            resolvedInstanceSettings,
+            configuredTaskEnvironment,
+            secretKeys,
+            adapterEnv,
+            agentIdentity,
+            observability,
+            managedAiRuntime,
+            runtimeEnv,
+            useHostGitHub,
+            githubSelection,
+          },
+          session: {
+            runtimeSessionParamsForAdapter,
+            configuredModel,
+            sessionConfigMetadata,
+            goalCheckpointSession,
+          },
+          instructions: {
+            nativeInstructionWorkingCopy: preparedInstructions.nativeInstructionWorkingCopy,
+            collectStoppedInstructions: preparedInstructions.collectStoppedInstructions,
+            nativeInstructionReservation: preparedInstructions.nativeInstructionReservation,
+            releaseInstructionCopy,
+            get instructionCopy() { return preparedInstructions.instructionCopy; },
+            getInstructionSave: preparedInstructions.getInstructionSave,
+          },
+          trace: {
+            providerTraceCapture,
+            nativeRunnerPreparationSpans,
+            attestedQuestionResponseAtMs,
+            attemptStartedAtMs,
+            environmentAcquireStartedAtMs,
+            environmentRealizeEndedAtMs,
+          },
+          control: {
+            executionControl,
+            executionPhaseContext,
+            dispatchResolvedInteractionContinuationWithAtomicGate,
+          },
+          output: {
+            identityRedactor,
+            appendIdentityRedactedLog,
+            onLog,
+            onPersistedNativeLog,
+            onAdapterEvent,
+            onAdapterEventBatch,
+            onAdapterMeta,
+          },
+          services: {
+            executionWorkspacesSvc,
+            instanceSettings,
+            envOrchestrator,
+            upsertTaskSession,
+            getRun,
+            cancelRunInternal,
+            enqueueWakeup,
+            persistRunProcessMetadata,
+            recordCurrentHeartbeatRunRuntimeProgress,
+            dispatchPendingNativeStatusWakeups,
+          },
+          effects: {
+            onUsageCaptureReady: (value) => { persistUsageCaptureFailure = value; },
+            onNativeDispatchStarted: () => { nativeDispatchStarted = true; },
+            onTaskSessionPublicationReady: (value) => { taskSessionPublication = value; },
+            onLegacyAdapterEntered: () => {
+              legacyAdapterEntered = true;
+              // A direct adapter reports its own progress from here on.
+              try { endRunStartup(run.id); } catch { /* Status display never blocks dispatch. */ }
+              legacyLocalAdapterEntered = legacyAdapterNeedsLocalProcessSettlement({
+                adapterType: adapter.type, executionTargetKind: executionTarget?.kind,
+              });
+            },
+            onNativeWorkspaceFinalizeScheduled: () => { nativeWorkspaceFinalizeScheduled = true; },
+            onNativeSessionResumeScheduled: () => { nativeSessionResumeScheduled = true; },
+            onNativeOwnershipHeld: () => { nativeOwnershipHeld = true; },
+            onProviderResourceDisposition: (value) => { providerResourceDispositionForRun = value; },
+            onWorkspaceRestoreFailure: (evidence) => { requiredWorkspaceRestoreEvidence = evidence; },
+          },
+        }));
+        if (!execution.dispatched) return;
+        const { adapterResult } = execution;
+        // Reconcile the referenced-project set against the real remote staging outcome. A referenced
+        // project can pass authorization and clone locally at run prep, then fail to stage into the
+        // sandbox during execution. The run-prep observability above counts such a project as synced,
+        // so emit a second, stage-time line that counts each staging failure as a first-class
+        // `staging` failure. The synced set is the resolved referenced projects minus the ones that
+        // failed to stage. A run with no staging failure stays silent, so the anchor-only and
+        // fully-synced paths add no noise.
+        const referencedProjectStagingFailures =
+          adapterResult.referencedProjectStagingFailures ?? [];
+        if (referencedProjectStagingFailures.length > 0) {
+          const stagingFailedProjectIds = new Set(
+            referencedProjectStagingFailures.map(
+              (failure) => failure.projectId,
+            ),
+          );
+          const stagedProjectObservability =
+            buildReferencedProjectRunObservability({
+              syncedProjectIds: resolvedWorkspace.additionalWorkspaces
+                .map((additional) => additional.projectId)
+                .filter((projectId) => !stagingFailedProjectIds.has(projectId)),
+              failures: referencedProjectStagingFailures.map((failure) => ({
+                projectId: failure.projectId,
+                reason: "staging" as const,
+                error: failure.error,
+              })),
+            });
+          logger.info(
+            {
+              runId: run.id,
+              companyId: agent.companyId,
+              issueId: issueRef?.id ?? null,
+              ...stagedProjectObservability,
+            },
+            "run referenced-project remote staging",
+          );
+        }
+        await recordHeartbeatAdapterRuntimeServices(db, {
+          run, agent, issueId, issueRef, executionWorkspace, context, issuesSvc, onLog,
+          adapterResult, runtimeServices,
+        });
+        await measureRunPhase("completion.run", () => runCompletion.completeRun({
+          run, agent, issueId, issueRef, signal: executionControl.controller.signal,
+          output: runOutput,
+          session: { runtimeForAdapter, previousSessionParams, taskKey, configuredModel, sessionConfigMetadata },
+          readFailureReportSecrets,
+          adapterResult, sessionCodec, taskSessionForRun, sessionCompaction,
+          configFreshnessResultMetadata, runLedgerScope, currentUserRedactionOptions,
+          providerTraceCapture: providerTraceCapture !== null,
+          onProviderTraceFinalized: () => { providerTraceFinalized = true; },
+          issueContext,
+          resolvedAiConnectionId:
+            managedAiRuntime?.attribution?.connectionId ??
+            (aiBinding && "connectionId" in aiBinding ? aiBinding.connectionId : undefined),
+          onLog,
+        }));
+      } catch (err) {
+        await persistUsageCaptureFailure?.();
+        const agentDirectoryDeferral = await deferRunForBusyAgentDirectory(db, {
+          run, error: err, leaseOwner: runOptions.nativeLeaseOwner, restartRecovery: runOptions.nativeRestartRecovery,
+          schedule: (runId, retryAt, mode) => scheduleNativeSessionResumeDispatch(runId, retryAt, mode),
+          record: retryAt => appendRunEvent(run, { eventType: "lifecycle", stream: "system", level: "info",
+            message: "Another run of this agent is still using its files; this run continues when it finishes",
+            payload: { retryReasonCode: "agent_directory_operation_busy", nextAttemptAt: retryAt.toISOString() } }),
+        });
+        if (agentDirectoryDeferral === "deferred") {
+          nativeSessionResumeScheduled = true;
+          return;
+        }
+        if (agentDirectoryDeferral === "pre_admission") throw err;
+        if (err instanceof NativeStartupCleanupPendingError) {
+          await requestStartupCleanup(err);
+          return;
+        }
+        if (err instanceof NativeControllerDetachedForRestartError) {
+          nativeSessionResumeScheduled = true;
+          detachedWithoutHandoff = !shutdownHandedOff() && await ownNativeExecutionLeaseLapsed(db, run)
+            .catch(() => false);
+          return;
+        }
+        if (err instanceof NativeRunnerOwnershipUnverifiedError) {
+          nativeOwnershipHeld = true;
+          const heldRun = await getRun(run.id);
+          if (heldRun)
+            await markNativeOwnershipUnverified(heldRun, {
+              reason: err.reason,
+            });
+          return;
+        }
+        if (err instanceof NativeCancellationPendingRecoveryError) {
+          await preserveNativeWorkspaceOnFailure();
+          // A fresh attempt that never entered dispatch had no provider work and
+          // no other controller, so it settles the recorded Stop itself. A
+          // restart-recovery or reattach attempt may still have a live remote
+          // runner; it keeps waiting for that owner's acknowledgement.
+          await cancelRunInternal(
+            run.id,
+            "Recovered durable native run cancellation",
+            { nativeStopRecovery: { exitedBeforeDispatch: !nativeDispatchMayHaveStarted() } },
+          );
+          return;
+        }
+        if (err instanceof NativeSessionResumeScheduledError) {
+          const retryMessage =
+            err.original instanceof Error
+              ? err.original.message
+              : String(err.original ?? "");
+          const waitingForRetainedOwner = retryMessage === NATIVE_RETAINED_OWNER_WAIT;
+          const retryReasonCode = waitingForRetainedOwner ? NATIVE_RETAINED_OWNER_WAIT : /native_finalization_missing/i.test(
+            retryMessage,
+          )
+            ? "semantic_result_missing"
+            : "native_session_interrupted";
+          const coordinator = await db
+            .select({
+              nextAttemptAt: nativeRunFinalizations.nextAttemptAt,
+              attempt: nativeRunFinalizations.attempt,
+              failureDetail: nativeRunFinalizations.failureDetail,
+            })
+            .from(nativeRunFinalizations)
+            .where(eq(nativeRunFinalizations.runId, run.id))
             .limit(1)
             .then((rows) => rows[0] ?? null);
-
-          if (existingDeferred) {
-            const existingDeferredPayload = parseObject(existingDeferred.payload);
-            const existingDeferredContext = parseObject(existingDeferredPayload[DEFERRED_WAKE_CONTEXT_KEY]);
-            const mergedDeferredContext = mergeCoalescedContextSnapshot(
-              existingDeferredContext,
-              enrichedContextSnapshot,
-            );
-            const mergedDeferredPayload = {
-              ...existingDeferredPayload,
-              ...(payload ?? {}),
-              issueId,
-              [DEFERRED_WAKE_CONTEXT_KEY]: mergedDeferredContext,
-            };
-
-            await tx
-              .update(agentWakeupRequests)
-              .set({
-                payload: mergedDeferredPayload,
-                coalescedCount: (existingDeferred.coalescedCount ?? 0) + 1,
-                updatedAt: new Date(),
-              })
-              .where(eq(agentWakeupRequests.id, existingDeferred.id));
-
-            return { kind: "deferred" as const };
+          await appendRunEvent(run, {
+            eventType: "lifecycle",
+            stream: "system",
+            level: "warn",
+            message:
+              waitingForRetainedOwner ? "native continuation waiting for the retained controller lease"
+                : retryReasonCode === "semantic_result_missing"
+                ? "provider turn completed without a semantic result; same-run disposition recovery persisted"
+                : "native session transport interrupted; same-run resume persisted",
+            payload: {
+              attempt: coordinator?.attempt ?? null,
+              nextAttemptAt: coordinator?.nextAttemptAt?.toISOString() ?? null,
+              fallbackSuppressed: true,
+              retryReasonCode,
+              // The executor has already redacted and bounded this diagnostic
+              // before persisting it. Retain it on the immutable transition
+              // event as well: a same-run retry reopens the log stream, so the
+              // first attempt's stderr must not be the only explanation for
+              // why a live warm runner was replaced.
+              failureDetail: coordinator?.failureDetail ?? null,
+            },
+          }).catch(() => undefined);
+          const failedAttachment = describeFailedAttachment(
+            (coordinator?.failureDetail as { message?: unknown } | null)?.message,
+          );
+          if (failedAttachment) {
+            await appendRunEvent(run, { eventType: "lifecycle", stream: "system", level: "warn", message: failedAttachment,
+              payload: { code: "native_run_attach_failed" } }).catch(() => undefined);
           }
-
-          await tx.insert(agentWakeupRequests).values({
-            companyId: agent.companyId,
-            agentId,
-            source,
-            triggerDetail,
-            reason: "issue_execution_deferred",
-            payload: deferredPayload,
-            status: "deferred_issue_execution",
-            requestedByActorType: opts.requestedByActorType ?? null,
-            requestedByActorId: opts.requestedByActorId ?? null,
-            idempotencyKey: opts.idempotencyKey ?? null,
-          });
-
-          return { kind: "deferred" as const };
+          if (coordinator?.nextAttemptAt) {
+            scheduleNativeSessionResumeDispatch(
+              run.id,
+              coordinator.nextAttemptAt,
+            );
+          }
+          return;
         }
-
-        const wakeupRequest = await tx
-          .insert(agentWakeupRequests)
-          .values({
-            companyId: agent.companyId,
-            agentId,
-            source,
-            triggerDetail,
-            reason,
-            payload,
-            status: "queued",
-            requestedByActorType: opts.requestedByActorType ?? null,
-            requestedByActorId: opts.requestedByActorId ?? null,
-            idempotencyKey: opts.idempotencyKey ?? null,
-          })
-          .returning()
-          .then((rows) => rows[0]);
-
-        const newRun = await tx
-          .insert(heartbeatRuns)
-          .values({
-            companyId: agent.companyId,
-            agentId,
-            invocationSource: source,
-            triggerDetail,
-            status: "queued",
-            wakeupRequestId: wakeupRequest.id,
-            contextSnapshot: enrichedContextSnapshot,
-            sessionIdBefore: sessionBefore,
-          })
-          .returning()
-          .then((rows) => rows[0]);
-
-        await tx
-          .update(agentWakeupRequests)
-          .set({
-            runId: newRun.id,
-            updatedAt: new Date(),
-          })
-          .where(eq(agentWakeupRequests.id, wakeupRequest.id));
-
-        await tx
-          .update(issues)
-          .set({
-            executionRunId: newRun.id,
-            executionAgentNameKey: agentNameKey,
-            executionLockedAt: new Date(),
-            updatedAt: new Date(),
-          })
-          .where(eq(issues.id, issue.id));
-
-        return { kind: "queued" as const, run: newRun };
+        if (err instanceof NativeWorkspaceFinalizationBusyError
+          || err instanceof NativeWorkspaceFinalizationOwnershipLostError) {
+          // Another exact owner is finishing copyback, or this owner lost its
+          // lock connection. Preserve the accepted result and let reconciliation
+          // inspect durable ownership; neither case consumes an export retry.
+          logger.info({ runId: run.id, reason: err.message }, "native workspace finalization deferred to its durable owner");
+          return;
+        }
+        if (err instanceof NativeWorkspaceFinalizeScheduledError) {
+          const coordinator = await db
+            .select({
+              nextAttemptAt: nativeRunFinalizations.nextAttemptAt,
+              attempt: nativeRunFinalizations.attempt,
+            })
+            .from(nativeRunFinalizations)
+            .where(eq(nativeRunFinalizations.runId, run.id))
+            .limit(1)
+            .then((rows) => rows[0] ?? null);
+          await appendRunEvent(run, {
+            eventType: "lifecycle",
+            stream: "system",
+            level: err.terminalFailure ? "error" : "warn",
+            message: err.terminalFailure
+              ? err.reasonCode === "workspace_sync_out_failed"
+                  ? "native result is durable; automatic workspace copy-back retries stopped and saved work is retained for export repair"
+                  : "native result is durable, but the sandbox containing unexported workspace changes is unrecoverable"
+              : "native result is durable; workspace copy-back will retry without another provider turn",
+            payload: {
+              attempt: coordinator?.attempt ?? null,
+              nextAttemptAt: coordinator?.nextAttemptAt?.toISOString() ?? null,
+              fallbackSuppressed: true,
+              retryReasonCode: err.reasonCode,
+            },
+          }).catch(() => undefined);
+          if (err.terminalFailure) {
+            // The durable coordinator already failed the run, blocked the
+            // issue, and cleared its execution lock. Let ordinary teardown
+            // release the lease while retaining the sandbox and its unexported work.
+            nativeWorkspaceFinalizeScheduled = false;
+            providerResourceDispositionForRun = "stop_and_retain";
+            await finalizeAgentStatus(
+              run.agentId,
+              "failed",
+              `native_${err.reasonCode}`,
+              { wasFirstHeartbeat: timerClaimWasFirstHeartbeat(run) },
+            ).catch(() => undefined);
+          }
+          return;
+        }
+        if (await leaveToNextController(err)) return;
+        // An unretired predecessor on a reused sandbox: no provider work ran,
+        // so the next attempt starts on a fresh sandbox restored from the save.
+        const predecessorRetirementFallback = await preparePredecessorRetirementFallback(db, run, err).catch(error => {
+          logger.warn({ err: error, runId: run.id }, "could not prepare a fresh sandbox for the next attempt; keeping the failed workspace");
+          return null;
+        });
+        if (!predecessorRetirementFallback && !(await preserveNativeWorkspaceOnFailure())) {
+          const claim = runOptions.nativeRestartRecovery;
+          let releaseFailed = false;
+          restartClaimLapsed = claim !== undefined && await releaseLapsedNativeRestartClaim({ db, companyId: run.companyId, runId: run.id,
+            leaseOwner: claim.leaseOwner, controllerGeneration: claim.controllerGeneration, providerAttempt: claim.providerAttempt })
+            .catch(releaseError => {
+              logger.warn({ err: releaseError, runId: run.id }, "lapsed native restart claim could not be released; restart recovery will reclaim it after expiry");
+              releaseFailed = true;
+              return false;
+            });
+          logger.warn({ runId: run.id, err: identityRedactor.redact({ message: err instanceof Error ? err.message : String(err),
+            stack: err instanceof Error ? err.stack : undefined }), restartClaim: claim?.kind ?? null, restartClaimLapsed },
+            restartClaimLapsed ? "native restart claim lapsed during a failed preparation; released it for restart recovery"
+              : releaseFailed ? "native run failure left to restart recovery after its claim release failed"
+              : "native run failure left to the workspace owner that holds the run");
+          return;
+        }
+        const failed = await runCompletion.failRun({
+          run, agent, issueId, issueRef, signal: executionControl.controller.signal,
+          output: runOutput,
+          session: { runtimeForAdapter, previousSessionParams, taskKey, configuredModel, sessionConfigMetadata },
+          readFailureReportSecrets,
+          runId, err, identityRedactor, requiredWorkspaceRestoreEvidence, legacyAdapterEntered,
+          nativeDispatchMayHaveStarted: nativeDispatchMayHaveStarted(),
+          nativeRestartRecovery: runOptions.nativeRestartRecovery,
+          nativeLeaseOwner: runOptions.nativeLeaseOwner,
+          nativeResumeClaim: runOptions.nativeResumeClaim,
+          goalCheckpointSession, previousSessionDisplayId, taskSession, predecessorRetirementFallback,
+        });
+        // The failed run's workspace could not be proven unchanged: keep it as today.
+        if (failed?.preserveFailedWorkspace) await preserveNativeWorkspaceOnFailure();
+      }
+    } catch (outerErr) {
+      if (!nativeDispatchMayHaveStarted()) {
+        await budgets.markRunAttemptPreLeaseFailed(run.companyId, {
+          agentId: run.agentId,
+          projectId: readNonEmptyString(parseObject(run.contextSnapshot).projectId),
+          heartbeatRunId: run.id,
+          triggerKind: "pre_lease_failed",
+        }).catch(() => undefined);
+      }
+      if (nativeStartupCleanupScheduled || nativeStartupCleanupError || outerErr instanceof NativeStartupCleanupPendingError) {
+        const pending = outerErr instanceof NativeStartupCleanupPendingError ? outerErr : nativeStartupCleanupError;
+        if (!nativeStartupCleanupScheduled && pending) await requestStartupCleanup(pending).catch(error => {
+          logger.warn({ err: error, runId: run.id }, "Native startup cleanup intent will retry through owned recovery");
+        });
+      } else if (
+        nativeOwnershipHeld ||
+        outerErr instanceof NativeRunnerOwnershipUnverifiedError
+      ) {
+        nativeOwnershipHeld = true;
+        const heldRun = await getRun(run.id).catch(() => null);
+        if (heldRun)
+          await markNativeOwnershipUnverified(heldRun, {
+            reason:
+              outerErr instanceof NativeRunnerOwnershipUnverifiedError
+                ? outerErr.reason
+                : "adopted_runner_authentication_timeout",
+          }).catch(() => undefined);
+      } else if (outerErr instanceof StaleExecutionContinuationError) {
+        // The queued continuation became obsolete before adapter dispatch.
+        // Use cancellation settlement so wakeup, issue ownership, agent state,
+        // and notifications agree; do not retry work for the previous owner.
+        // A user's message it carried that no run read is saved first, so the
+        // release reopens the finished task for it (work-intent outbox). If
+        // this fast path fails or the closing run has not settled yet, the
+        // ownership reconciler saves it once that run settles.
+        await deferUndeliveredCommentsOfStaleRun(db, run).catch(err =>
+          logger.warn({ err, runId: run.id }, "could not save the messages of a stale continuation"));
+        await cancelRunInternal(run.id, outerErr.code, {
+          errorCode: outerErr.code,
+          eventMessage: "stale execution continuation cancelled before dispatch",
+          suppressImmediateRecovery: true,
+        });
+      } else if (outerErr instanceof ChatCompletionSupersededError && !nativeDispatchMayHaveStarted()) {
+        await cancelRunInternal(run.id, outerErr.code, {
+          errorCode: outerErr.code,
+          eventMessage: "superseded chat completion turn cancelled before dispatch",
+          suppressImmediateRecovery: true,
+        });
+      } else if (outerErr instanceof AgentDirectoryPreparationDeferral && await finalizeAgentDirectoryBusyDeferral(run, outerErr)
+        .catch(deferralErr => {
+          logger.error({ err: deferralErr, runId }, "failed to finalize agent-directory deferral");
+          return false;
+        })) {
+        logger.info({ runId }, "run deferred while another run of the agent uses its files");
+      } else if (isWorkspaceBusyDeferral(outerErr)) {
+        // Expected contention on a shared project workspace, not a
+        // failure: park the run as a bounded scheduled retry and leave the
+        // holder undisturbed. The finally block below still releases
+        // leases, runtime services, and scratch for this run.
+        await finalizeWorkspaceBusyDeferral(run, outerErr).catch(
+          (deferralErr) => {
+            logger.error(
+              { err: deferralErr, runId },
+              "failed to finalize workspace-busy deferral",
+            );
+          },
+        );
+      } else if (!(await leaveToNextController(outerErr))) {
+        const cancelledBeforeDispatch =
+          !legacyAdapterEntered &&
+          !nativeDispatchStarted &&
+          executionControl.controller.signal.aborted &&
+          !(executionControl.controller.signal.reason instanceof LegacyControllerLeaseLostError) &&
+          (await getRun(run.id).catch(() => null))?.status === "cancelled";
+        if (cancelledBeforeDispatch) {
+          logger.info({ runId: run.id }, "run preparation stopped after cancellation");
+        } else {
+          await preserveNativeWorkspaceOnFailure();
+          if (!nativeOwnershipHeld && !nativeStartupCleanupScheduled && !nativeStartupCleanupError) {
+            await runCompletion.failRunSetup({
+              run, runId, outerErr, signal: executionControl.controller.signal,
+              providerDispatchStarted: legacyAdapterEntered || nativeDispatchStarted,
+              nativeDispatchMayHaveStarted: nativeDispatchMayHaveStarted(),
+              identityRedactor, readFailureReportSecrets,
+            });
+            legacyPreparationFailedBeforeDispatch = !legacyAdapterEntered && !nativeDispatchStarted;
+          } else {
+            logger.warn({ runId: run.id, err: identityRedactor.redact({ message: outerErr instanceof Error ? outerErr.message : String(outerErr),
+              stack: outerErr instanceof Error ? outerErr.stack : undefined }), nativeOwnershipHeld },
+            "native run setup failure left to the owner that holds the run");
+          }
+        }
+        // A failed re-preparation must not keep its recovery claim open.
+        if (runOptions.nativeRestartRecovery && !legacyAdapterEntered && !nativeDispatchStarted)
+          await settleFailedNativeRecoveryPreparation(db, { companyId: run.companyId, runId: run.id,
+            claim: runOptions.nativeRestartRecovery }).catch(error =>
+            logger.warn({ err: error, runId: run.id }, "Failed native recovery preparation could not be settled"));
+      }
+    } finally {
+      let legacyCleanupSettled = false;
+      let failedProcessCancellationSeen = failedProcessRunCancellations.has(run.id);
+      await instructionWorkingCopy?.nativeInstructionReservation?.release().catch(error => logger.warn({ runId: run.id, err: error }, "Managed warm session preparation cleanup failed"));
+      let latestRun = await getRun(run.id).catch(() => null);
+      if (preparationHandedOff() && (!latestRun || latestRun.status === "running")) nativeSessionResumeScheduled = true;
+      nativeOwnershipHeld =
+        nativeOwnershipHeld ||
+        Boolean(latestRun && isNativeRunnerOwnershipHeld(latestRun));
+      const preserveLivePluginAiLease = shouldPreserveLivePluginAiLease({
+        currentAttemptDispatched: nativeDispatchStarted || dispatchGateEntered,
+        nativeSessionResumeScheduled,
+        nativeOwnershipHeld,
+        shutdownHandedOff: shutdownHandedOff(),
+        latestRunTerminal: Boolean(latestRun && isHeartbeatRunTerminalStatus(latestRun.status)),
       });
+      if (managedAiRuntime) {
+        await managedAiRuntime
+          .cleanup(preserveLivePluginAiLease ? { preservePluginLease: true } : undefined)
+          .catch(() => logger.warn({ runId: run.id }, "AI connection refresh or cleanup failed"));
+      }
+      if (cloudTrialRuntimeCleanup) await cloudTrialRuntimeCleanup().catch(() => logger.warn({ runId: run.id }, "Cloud trial inference proxy cleanup failed"));
+      await earlyWarmFingerprintPrefetch?.drain();
+      try {
+        if (latestRun && isHeartbeatRunTerminalStatus(latestRun.status)) {
+          await writeExecutionControl(db, DELIVERY_QUEUES.executionFinalization, tx => tx
+            .update(heartbeatRuns)
+            .set({ executionControlDeadlineAt: null })
+            .where(eq(heartbeatRuns.id, run.id)), { companyId: run.companyId, runId: run.id });
+        }
+        // Trace capture is debug-only and must settle independently of every
+        // provider outcome. Adapter/setup failures used to skip the success-path
+        // finalizer, leaving metadata permanently stuck at `capturing` even when
+        // runnerd had already closed (or never managed to write) its sidecar.
+        // Same-run native resumes retain the open capture until the resumed
+        // execution reaches a true terminal boundary.
+        if (
+          providerTraceCapture &&
+          !providerTraceFinalized &&
+          !nativeSessionResumeScheduled
+        ) {
+          try {
+            await traceStore.finalize(run.id, run.companyId);
+            providerTraceFinalized = true;
+          } catch (traceFinalizeError) {
+            logger.warn(
+              { err: traceFinalizeError, runId: run.id },
+              "provider trace finalization failed during heartbeat teardown",
+            );
+          }
+        }
+        // Close the invariant "environment lease released implies the run is
+        // terminal". When the teardown reaches this point with the run still
+        // running or queued, force a terminal status before the lease is
+        // released, so the UI never shows a finished task as "Live".
+        if (
+          latestRun &&
+          !nativeSessionResumeScheduled &&
+          !nativeWorkspaceFinalizeScheduled &&
+          !nativeOwnershipHeld && !nativeStartupCleanupScheduled && !nativeStartupCleanupError
+        ) {
+          latestRun = await terminalizeRunOnLeaseRelease(latestRun).catch(
+            (terminalizeErr) => {
+              logger.error(
+                { err: terminalizeErr, runId: run.id },
+                "failed to terminalize run before environment lease release",
+              );
+              return latestRun;
+            },
+          );
+        }
+        // Warm retention is earned only by a fully successful turn. A failed,
+        // cancelled, or timed-out run stops the reusable sandbox so the next
+        // acquisition must revalidate and explicitly resume it.
+        nativeOwnershipHeld =
+          nativeOwnershipHeld ||
+          Boolean(latestRun && isNativeRunnerOwnershipHeld(latestRun));
+        providerResourceDispositionForRun =
+          providerResourceDispositionForTerminalRun(
+            providerResourceDispositionForRun,
+            latestRun?.status,
+          );
+        if (
+          !nativeSessionResumeScheduled &&
+          !nativeWorkspaceFinalizeScheduled &&
+          !nativeOwnershipHeld && !nativeStartupCleanupScheduled && !nativeStartupCleanupError
+        ) {
+          // Keep launchers during same-run recovery. At a terminal boundary all
+          // operations have settled; clean before the remote lease can be stopped.
+          if (
+            githubLauncherLocation &&
+            latestRun &&
+            isHeartbeatRunTerminalStatus(latestRun.status)
+          ) {
+            await cleanupGitHubOperationLaunchers(githubLauncherLocation).catch(
+              (err) => {
+                logger.warn(
+                  { err, runId: run.id },
+                  "failed to clean managed GitHub launchers",
+                );
+              },
+            );
+          }
+          // A retained or unverified process stays above this release boundary.
+          // If no stopped-copy capture occurred, preserve an explicit loss report.
+          // Never let instruction-copy cleanup errors skip environment lease release.
+          await instructionWorkingCopy?.releaseWarmInstructionPreparation?.().catch((err) => {
+            logger.warn({ err, runId: run.id }, "failed to release warm instruction preparation during teardown");
+          });
+          const uncapturedInstructions = await instructionCopies.reportUnavailable(run.companyId, run.id).catch((err) => {
+            logger.warn({ err, runId: run.id }, "failed to report unavailable instruction copy during teardown");
+            return null;
+          });
+          if (uncapturedInstructions?.state === "unavailable") {
+            await appendRunEvent(run, { eventType: "instruction_save", stream: "system", level: "warn",
+              message: "Instruction edits could not be recovered before environment release. No instruction save is claimed.",
+              payload: { state: "unavailable", code: uncapturedInstructions.errorCode } }).catch((err) => {
+              logger.warn({ err, runId: run.id }, "failed to append unavailable instruction save event during teardown");
+            });
+          }
+          await withAdapterExecutionPhase(executionPhaseContext, "instruction_cleanup", releaseInstructionCopy).catch((err) => {
+            logger.warn({ err, runId: run.id }, "failed to clean up instruction copy during teardown");
+          });
+          await withAdapterExecutionPhase(executionPhaseContext, "lease_release", () => releaseEnvironmentLeasesForRun({
+            runId: run.id,
+            companyId: run.companyId,
+            agentId: run.agentId,
+            status: latestRun?.status,
+            failureReason: latestRun?.error ?? undefined,
+            providerResourceDisposition: providerResourceDispositionForRun,
+            nativeLifecycleTelemetry: nativeLifecycleTelemetryForRun,
+          }));
+          if (taskSessionPublication && latestRun?.status === "cancelled" && latestRun.runtimeMode === "native") {
+            await publishStoppedNativeSession(db, run.id, taskSessionPublication)
+              .then(outcome => logger.info({ runId: run.id, outcome }, "stopped run's task session"))
+              .catch(err => logger.warn({ err, runId: run.id }, "could not keep a stopped run's task session"));
+          }
+          crashPoint("environment.lease.after_release_before_runtime_services");
+          await releaseRuntimeServicesForRun(run.id).catch(() => undefined);
+          legacyCleanupSettled = true;
+        }
+        if (
+          runScratch &&
+          latestRun &&
+          isHeartbeatRunTerminalStatus(latestRun.status)
+        ) {
+          const scratchForCleanup = runScratch;
+          let scratchCleanup: Awaited<
+            ReturnType<typeof cleanupHeartbeatRunScratch>
+          > | null = null;
+          try {
+            scratchCleanup = await cleanupHeartbeatRunScratch({
+              scratch: scratchForCleanup,
+              processGroupId: latestRun.processGroupId,
+              isProcessGroupAlive,
+            });
+          } catch (scratchCleanupError) {
+            legacyCleanupSettled = false;
+            logger.warn(
+              {
+                err: scratchCleanupError,
+                runId: run.id,
+                scratchDir: scratchForCleanup.dir,
+              },
+              "failed to clean heartbeat run scratch directory",
+            );
+            await appendRunEvent(latestRun, {
+              eventType: "error",
+              stream: "system",
+              level: "warn",
+              message: "run scratch cleanup failed",
+              payload: {
+                dir: scratchForCleanup.dir,
+                error:
+                  scratchCleanupError instanceof Error
+                    ? scratchCleanupError.message
+                    : String(scratchCleanupError),
+              },
+            }).catch(() => undefined);
+          }
+          if (scratchCleanup) {
+            // Scratch cleanup verifies the owned process group, including
+            // grandchildren. The main adapter's exit is not this proof.
+            if (!scratchCleanup.removed) legacyCleanupSettled = false;
+            await appendRunEvent(latestRun, {
+              eventType: "lifecycle",
+              stream: "system",
+              level: scratchCleanup.removed ? "info" : "warn",
+              message: scratchCleanup.removed
+                ? "run scratch cleaned"
+                : `run scratch cleanup skipped: ${scratchCleanup.reason}`,
+              payload: scratchCleanup,
+            }).catch((scratchCleanupEventError) => {
+              logger.warn(
+                {
+                  err: scratchCleanupEventError,
+                  runId: run.id,
+                  scratchDir: scratchForCleanup.dir,
+                },
+                "failed to record heartbeat run scratch cleanup event",
+              );
+            });
+            // Earlier process attempts of this run (before a restart) left their
+            // own scratch directories; the run is terminal, so remove them too.
+            if (scratchCleanup.removed) {
+              await sweepOrphanedRunScratch({
+                runId: run.id,
+                resolveRunStates: async (ids) => new Map(ids.map((id) => [id, "terminal" as const])),
+              }).catch((sweepError) => {
+                logger.warn({ err: sweepError, runId: run.id }, "failed to sweep earlier run scratch attempts");
+              });
+            }
+          }
+        }
+        if (latestRun?.status === "interrupted" && latestRun.runtimeMode === "legacy" &&
+            !latestRun.runtimeModeResolvedAt && latestRun.executionStage === "preparing") {
+          latestRun = await settleInterruptedNativeBootstrap(db, { run: latestRun,
+            providerDispatchStarted: legacyAdapterEntered || nativeDispatchStarted || nativeOwnershipHeld,
+          }) ?? latestRun;
+        }
+        if (latestRun?.status === "cancelled" && latestRun.runtimeMode === "legacy") {
+          const settled = await settleCancelledLegacyPreparation(db, { run: latestRun,
+            providerDispatchStarted: legacyAdapterEntered || nativeDispatchStarted || nativeOwnershipHeld,
+          });
+          latestRun = settled ?? latestRun;
+          // A pause may already have been released while this Stop unwound.
+          const settledIssueId = settled?.issueId ?? settled?.contextSnapshot?.issueId;
+          if (typeof settledIssueId === "string") {
+            await resumePauseInterruptedWork(db, { companyId: settled!.companyId, issueIds: [settledIssueId],
+              actor: { actorType: "system", actorId: "system" }, wakeup: enqueueWakeup,
+            }).catch(error => logger.warn({ err: error, runId: run.id }, "Could not resume work after a released pause"));
+          }
+        }
+        if (latestRun?.status === "cancelled" && !nativeDispatchStarted && !nativeOwnershipHeld &&
+            (latestRun.runtimeMode === "native" ||
+              parseObject(latestRun.resultJson?.startupCancellation).beforeNativeSelection === true)) {
+          // This executor has finished preparation and lease cleanup without
+          // handing off to native execution. Keep a durable receipt for admission
+          // after a restart; cleanup receipts are independently rechecked there.
+          await db.update(heartbeatRuns).set({
+            resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) ||
+              ${JSON.stringify({ startupPreparationSettledAt: new Date().toISOString() })}::jsonb`,
+          }).where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.status, "cancelled")));
+        }
+        if (latestRun?.runtimeMode === "native" && isHeartbeatRunTerminalStatus(latestRun.status) &&
+            !nativeSessionResumeScheduled && !nativeWorkspaceFinalizeScheduled && !nativeOwnershipHeld && !nativeStartupCleanupScheduled && !nativeStartupCleanupError) {
+          await settleNativeRunProcess(db, run.id).catch(error => {
+            logger.warn({ err: error, runId: run.id }, "failed to release settled native process identity");
+          });
+          await acknowledgeRemoteStop(run.id, run.companyId).catch(error => {
+            logger.warn({ err: error, runId: run.id }, "failed to acknowledge Stop after native process settlement");
+          });
+        }
+        await db.update(heartbeatRuns).set({
+          executionStage: sql`case when ${heartbeatRuns.status} = 'cancelled' then 'settled' else ${heartbeatRuns.executionStage} end`,
+          controllerLeaseExpiresAt: null,
+        }).where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.runtimeMode, "legacy"),
+          eq(heartbeatRuns.controllerBootId, legacyControllerBootId),
+          inArray(heartbeatRuns.status, ["succeeded", "failed", "cancelled", "timed_out", "interrupted"])));
 
-      if (outcome.kind === "deferred" || outcome.kind === "skipped") return null;
-      if (outcome.kind === "coalesced") return outcome.run;
-
-      const newRun = outcome.run;
-      publishLiveEvent({
-        companyId: newRun.companyId,
-        type: "heartbeat.run.queued",
-        payload: {
-          runId: newRun.id,
-          agentId: newRun.agentId,
-          invocationSource: newRun.invocationSource,
-          triggerDetail: newRun.triggerDetail,
-          wakeupRequestId: newRun.wakeupRequestId,
-        },
-      });
-
-      await startNextQueuedRunForAgent(agent.id);
-      return newRun;
+        latestRun = await getRun(run.id).catch(() => null);
+        if (latestRun && isHeartbeatRunTerminalStatus(latestRun.status) && !isNativeRunnerOwnershipHeld(latestRun)) {
+          await appendRunEvent(run, { eventType: "lifecycle", stream: "system", level: "info", message: "task.run.measured",
+            payload: { phase: "task.run.measured", durationMs: Date.now() - (latestRun.startedAt ?? latestRun.createdAt).getTime(),
+              outcome: latestRun.status, durableSettlement: true } }).catch(error => logger.warn({ runId: run.id, error }, "Could not record terminal run duration"));
+        }
+      } finally {
+        clearPrefetchedPluginTaskDescriptionForRun(run.id);
+        clearPrefetchedLiveAppsForRun(run.id);
+        controllerLease.stop();
+        unregisterPreparationAbort();
+        activeRunExecutions.delete(run.id);
+        try { finishRunStartupStages(run.id); } catch { /* Status display never blocks settlement. */ }
+        drainRunPreparationPhases(run.id);
+        heartbeatQueue.releaseClaimBackoffsForTask(run);
+        if (restartClaimLapsed || detachedWithoutHandoff) scheduleNativeSessionResumeDispatch(run.id, new Date(), "restart");
+        // A failed owned Stop remains visible until this exact executor settles,
+        // including a graceful exit result arriving after the cancellation error.
+        // It is never retained beyond the active execution's cleanup.
+        failedProcessCancellationSeen ||= failedProcessRunCancellations.has(run.id);
+        failedProcessRunCancellations.delete(run.id);
+        executionControl.finish();
+        if (adapterExecutionControls.get(run.id) === executionControl) {
+          adapterExecutionControls.delete(run.id);
+        }
+      }
+      if (latestRun) await reconcileMuseNativeTerminalRun(db, latestRun);
+      // Scratch preparation is optional. Its removal cannot be the only proof
+      // that a local legacy adapter's closed-stdio descendants stopped.
+      if (legacyCleanupSettled && latestRun?.runtimeMode === "legacy" && legacyLocalAdapterEntered) {
+        legacyCleanupSettled = hasStoppedLocalProcessTree(latestRun);
+        const canRecordSettlement = () => legacyCleanupSettled &&
+          !nativeSessionResumeScheduled && !nativeWorkspaceFinalizeScheduled && !nativeOwnershipHeld &&
+          !nativeStartupCleanupScheduled && !nativeStartupCleanupError && !failedProcessCancellationSeen &&
+          !failedProcessRunCancellations.has(run.id) && !processRunCancellationSettlements.has(run.id) &&
+          !adapterExecutionControls.has(run.id) && !activeRunExecutions.has(run.id);
+        if (canRecordSettlement()) await recordLegacyProcessSettlement(db, latestRun, canRecordSettlement)
+          .catch(error => logger.warn({ runId: run.id, error }, "Could not record optional legacy process settlement"));
+      }
+      if (legacyCleanupSettled && latestRun?.runtimeMode === "legacy" && legacyPreparationFailedBeforeDispatch) {
+        const canRecordPreparation = () => legacyCleanupSettled && legacyPreparationFailedBeforeDispatch &&
+          !legacyAdapterEntered && !nativeDispatchStarted && !nativeSessionResumeScheduled && !nativeWorkspaceFinalizeScheduled &&
+          !nativeOwnershipHeld && !nativeStartupCleanupScheduled && !nativeStartupCleanupError && !failedProcessCancellationSeen &&
+          !failedProcessRunCancellations.has(run.id) && !processRunCancellationSettlements.has(run.id) &&
+          !adapterExecutionControls.has(run.id) && !activeRunExecutions.has(run.id) && !runningProcesses.has(run.id);
+        if (canRecordPreparation()) await recordLegacyPreparationSettlement(db, latestRun, canRecordPreparation)
+          .catch(error => logger.warn({ runId: run.id, error }, "Could not record optional legacy preparation settlement"));
+      }
+      // Terminalization precedes lease and adapter cleanup. Only now is the
+      // owner gone; retry pending input for ordinary completions as well as Stop.
+      if (latestRun?.runtimeMode === "legacy" && ["failed", "timed_out"].includes(latestRun.status) &&
+          latestRun.contextSnapshot?.explicitUserContinuation) {
+        // Re-run the same queue-first recovery decision after cleanup. Its
+        // earlier retry request could not authorize work while this executor
+        // still held its controller or environment lease.
+        await releaseIssueExecutionAndPromote(latestRun).catch(err => {
+          logger.error({ err, runId: run.id }, "failed to settle explicit continuation after cleanup");
+        });
+      }
+      if (latestRun?.runtimeMode === "legacy" && isHeartbeatRunTerminalStatus(latestRun.status)) {
+        const [pending] = await db.select({ id: agentWakeupRequests.id, payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(
+          eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),
+          eq(agentWakeupRequests.status, "deferred_issue_execution"),
+          sql`${agentWakeupRequests.payload}->>'issueId' = ${String(latestRun.contextSnapshot?.issueId)}`,
+        )).limit(1);
+        if (pending) await (pending.payload?.queuedCommentInterrupt
+          ? resumeQueuedCommentInterrupt(run.companyId, pending.id)
+          : releaseIssueExecutionAndPromote(latestRun, { suppressImmediateRecovery: true })).catch(err => {
+          logger.error({ err, runId: run.id }, "failed to promote legacy comment queue after cleanup");
+        });
+      }
+      if (
+        !nativeSessionResumeScheduled &&
+        !nativeWorkspaceFinalizeScheduled &&
+        !shutdownInProgress
+      ) {
+        if (latestRun) await resumeRemoteStopComments(latestRun).catch(err => {
+          logger.warn({ err, runId: run.id }, "failed to resume user messages after remote Stop");
+        });
+        if (latestRun && isHeartbeatRunTerminalStatus(latestRun.status)) {
+          await toolActionDeliveryService(db, { wakeup: trackWakeup })
+            .deliverForRun({ companyId: run.companyId, runId: run.id })
+            .catch(err => {
+              logger.warn({ err, runId: run.id }, "failed to deliver settled tool reviews after execution cleanup");
+            });
+        }
+        await startNextQueuedRunForAgent(run.agentId);
+        if (latestRun && isHeartbeatRunTerminalStatus(latestRun.status)) {
+          await notifyOtherAgentsQueuedOnSettledIssue(db, latestRun).catch(err => {
+            logger.warn({ err, runId: run.id }, "failed to wake the task's next owner after execution cleanup");
+          });
+        }
+      }
     }
-
-    const activeRuns = await db
-      .select()
-      .from(heartbeatRuns)
-      .where(and(eq(heartbeatRuns.agentId, agentId), inArray(heartbeatRuns.status, ["queued", "running"])))
-      .orderBy(desc(heartbeatRuns.createdAt));
-
-    const sameScopeQueuedRun = activeRuns.find(
-      (candidate) => candidate.status === "queued" && isSameTaskScope(runTaskKey(candidate), taskKey),
-    );
-    const sameScopeRunningRun = activeRuns.find(
-      (candidate) => candidate.status === "running" && isSameTaskScope(runTaskKey(candidate), taskKey),
-    );
-    const shouldQueueFollowupForCommentWake =
-      Boolean(wakeCommentId) && Boolean(sameScopeRunningRun) && !sameScopeQueuedRun;
-
-    const coalescedTargetRun =
-      sameScopeQueuedRun ??
-      (shouldQueueFollowupForCommentWake ? null : sameScopeRunningRun ?? null);
-
-    if (coalescedTargetRun) {
-      const mergedContextSnapshot = mergeCoalescedContextSnapshot(
-        coalescedTargetRun.contextSnapshot,
-        contextSnapshot,
-      );
-      const mergedRun = await db
-        .update(heartbeatRuns)
-        .set({
-          contextSnapshot: mergedContextSnapshot,
-          updatedAt: new Date(),
-        })
-        .where(eq(heartbeatRuns.id, coalescedTargetRun.id))
-        .returning()
-        .then((rows) => rows[0] ?? coalescedTargetRun);
-
-      await db.insert(agentWakeupRequests).values({
-        companyId: agent.companyId,
-        agentId,
-        source,
-        triggerDetail,
-        reason,
-        payload,
-        status: "coalesced",
-        coalescedCount: 1,
-        requestedByActorType: opts.requestedByActorType ?? null,
-        requestedByActorId: opts.requestedByActorId ?? null,
-        idempotencyKey: opts.idempotencyKey ?? null,
-        runId: mergedRun.id,
-        finishedAt: new Date(),
-      });
-      return mergedRun;
-    }
-
-    const wakeupRequest = await db
-      .insert(agentWakeupRequests)
-      .values({
-        companyId: agent.companyId,
-        agentId,
-        source,
-        triggerDetail,
-        reason,
-        payload,
-        status: "queued",
-        requestedByActorType: opts.requestedByActorType ?? null,
-        requestedByActorId: opts.requestedByActorId ?? null,
-        idempotencyKey: opts.idempotencyKey ?? null,
-      })
-      .returning()
-      .then((rows) => rows[0]);
-
-    const sessionBefore = await resolveSessionBeforeForWakeup(agent, taskKey);
-
-    const newRun = await db
-      .insert(heartbeatRuns)
-      .values({
-        companyId: agent.companyId,
-        agentId,
-        invocationSource: source,
-        triggerDetail,
-        status: "queued",
-        wakeupRequestId: wakeupRequest.id,
-        contextSnapshot: enrichedContextSnapshot,
-        sessionIdBefore: sessionBefore,
-      })
-      .returning()
-      .then((rows) => rows[0]);
-
-    await db
-      .update(agentWakeupRequests)
-      .set({
-        runId: newRun.id,
-        updatedAt: new Date(),
-      })
-      .where(eq(agentWakeupRequests.id, wakeupRequest.id));
-
-    publishLiveEvent({
-      companyId: newRun.companyId,
-      type: "heartbeat.run.queued",
-      payload: {
-        runId: newRun.id,
-        agentId: newRun.agentId,
-        invocationSource: newRun.invocationSource,
-        triggerDetail: newRun.triggerDetail,
-        wakeupRequestId: newRun.wakeupRequestId,
-      },
-    });
-
-    await startNextQueuedRunForAgent(agent.id);
-
-    return newRun;
   }
+
+  async function agentInvocationStopBlocker(agentIds: string[], reason: string, options: StopInvocationOptions = {}) {
+    await cancelInvocationsForAgentsInternal(agentIds, reason, options);
+    const runs = await db.select().from(heartbeatRuns).where(inArray(heartbeatRuns.agentId, agentIds));
+    const leasesToRelease = await db.select({ runId: environmentLeases.heartbeatRunId }).from(environmentLeases)
+      .innerJoin(heartbeatRuns, eq(heartbeatRuns.id, environmentLeases.heartbeatRunId))
+      .where(and(inArray(heartbeatRuns.agentId, agentIds),
+        or(and(eq(heartbeatRuns.status, "cancelled"), inArray(environmentLeases.status, ["active", "pending_cleanup"])),
+          and(eq(environmentLeases.status, "retained"), eq(environmentLeases.cleanupStatus, "failed"))),
+        sql`not (coalesce((${environmentLeases.metadata}->'releaseDeferral'->>'retryAt')::timestamptz > now(), false)
+          and (${options.trigger ?? null}::text is null
+            or coalesce(${environmentLeases.metadata}->'releaseDeferral'->'triggers', '[]'::jsonb) ? ${options.trigger ?? ""}::text))`));
+    const needsRelease = new Set(leasesToRelease.map(lease => lease.runId));
+    let blocker: string | null = null;
+    for (const run of runs) {
+      const runBlocker = !isHeartbeatRunTerminalStatus(run.status) ? "run_not_terminal"
+        : liveRunExecutions.has(run.id) || adapterExecutionControls.has(run.id) || processRunCancellationSettlements.has(run.id)
+          ? "run_executing_here"
+          : run.controllerLeaseExpiresAt && run.controllerLeaseExpiresAt > new Date() ? "run_controller_lease_held" : null;
+      if (runBlocker) {
+        blocker ??= runBlocker;
+        continue;
+      }
+      if (needsRelease.has(run.id)) {
+        await releaseEnvironmentLeasesForRun({ runId: run.id, companyId: run.companyId,
+          agentId: run.agentId, status: run.status, providerResourceDisposition: "destroy",
+          ...(options.trigger ? { trigger: options.trigger } : {}) });
+      }
+    }
+    return blocker ?? agentExecutionStopBlocker(db, agentIds);
+  }
+
+  async function stopInvocationsForAgents(agentIds: string[], reason: string, options: StopInvocationOptions = {}) {
+    return (await agentInvocationStopBlocker(agentIds, reason, options)) === null;
+  }
+
+  const runDispatchWorkOwner = {
+    promoteDueScheduledRetries,
+    nextScheduledRetryAt,
+    resumeQueuedRunsAfterDrain,
+    listUndispatchedQueuedRuns: async (scope?: RunDispatchScope) => listUndispatchedQueuedRuns(db,
+      { ...scope, createdAfter: await getWorktreeExecutionCutoff() }),
+    schedulingSuppressed: async () => (await getSchedulingSuppression(true)).suppressed,
+  };
 
   return {
-    list: async (companyId: string, agentId?: string, limit?: number) => {
-      const query = db
-        .select(heartbeatRunListColumns)
-        .from(heartbeatRuns)
-        .where(
-          agentId
-            ? and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId))
-            : eq(heartbeatRuns.companyId, companyId),
-        )
-        .orderBy(desc(heartbeatRuns.createdAt));
+    recoverLegacyAccountingReceipt,
+    stopInvocationsForAgents,
+    agentInvocationStopBlocker,
+    prewarmAgent: (input: AgentPrewarmRequest) => agentPrewarm.request(input),
+    cancelAgentPrewarm: (companyId: string, userId: string, agentId: string) =>
+      agentPrewarm.cancel(companyId, userId, agentId),
+    waitForRunExecutionDrain: async (
+      runId: string,
+      options: { timeoutMs?: number; intervalMs?: number } = {},
+    ) => {
+      const timeoutMs = options.timeoutMs ?? 5_000;
+      const intervalMs = options.intervalMs ?? 25;
+      const deadline = Date.now() + timeoutMs;
 
-      const rows = limit ? await query.limit(limit) : await query;
-      return rows.map((row) => ({
-        ...row,
-        resultJson: summarizeHeartbeatRunResultJson(row.resultJson),
-      }));
+      while (liveRunExecutions.has(runId)) {
+        if (Date.now() >= deadline) {
+          throw new Error(
+            `Timed out waiting for heartbeat run ${runId} execution to drain`,
+          );
+        }
+        await new Promise((resolve) => setTimeout(resolve, intervalMs));
+      }
     },
+    list: listRuns,
 
     getRun,
 
-    getRuntimeState: async (agentId: string) => {
-      const state = await getRuntimeState(agentId);
-      const agent = await getAgent(agentId);
-      if (!agent) return null;
-      const ensured = state ?? (await ensureRuntimeState(agent));
-      const latestTaskSession = await db
-        .select()
-        .from(agentTaskSessions)
-        .where(and(eq(agentTaskSessions.companyId, agent.companyId), eq(agentTaskSessions.agentId, agent.id)))
-        .orderBy(desc(agentTaskSessions.updatedAt))
-        .limit(1)
-        .then((rows) => rows[0] ?? null);
-      return {
-        ...ensured,
-        sessionDisplayId: latestTaskSession?.sessionDisplayId ?? ensured.sessionId,
-        sessionParamsJson: latestTaskSession?.sessionParamsJson ?? null,
-      };
-    },
+    decorateActiveRunStatus: decorateHeartbeatRunRuntimeStatus,
+    recordRuntimeProgress: recordCurrentHeartbeatRunRuntimeProgress,
 
-    listTaskSessions: async (agentId: string) => {
-      const agent = await getAgent(agentId);
-      if (!agent) throw notFound("Agent not found");
+    getRunReadAccess,
+    getRunLogAccess,
+    getRunWorkspaceAccess,
 
-      return db
-        .select()
-        .from(agentTaskSessions)
-        .where(and(eq(agentTaskSessions.companyId, agent.companyId), eq(agentTaskSessions.agentId, agentId)))
-        .orderBy(desc(agentTaskSessions.updatedAt), desc(agentTaskSessions.createdAt));
-    },
+    getRuntimeState: getRuntimeStateWithSessions,
 
-    resetRuntimeSession: async (agentId: string, opts?: { taskKey?: string | null }) => {
-      const agent = await getAgent(agentId);
-      if (!agent) throw notFound("Agent not found");
-      await ensureRuntimeState(agent);
-      const taskKey = readNonEmptyString(opts?.taskKey);
-      const clearedTaskSessions = await clearTaskSessions(
-        agent.companyId,
-        agent.id,
-        taskKey ? { taskKey, adapterType: agent.adapterType } : undefined,
-      );
-      const runtimePatch: Partial<typeof agentRuntimeState.$inferInsert> = {
-        sessionId: null,
-        lastError: null,
-        updatedAt: new Date(),
-      };
-      if (!taskKey) {
-        runtimePatch.stateJson = {};
-      }
+    listTaskSessions,
 
-      const updated = await db
-        .update(agentRuntimeState)
-        .set(runtimePatch)
-        .where(eq(agentRuntimeState.agentId, agentId))
-        .returning()
-        .then((rows) => rows[0] ?? null);
+    resetRuntimeSession,
 
-      if (!updated) return null;
-      return {
-        ...updated,
-        sessionDisplayId: null,
-        sessionParamsJson: null,
-        clearedTaskSessions,
-      };
-    },
+    listEvents,
 
-    listEvents: (runId: string, afterSeq = 0, limit = 200) =>
-      db
-        .select()
-        .from(heartbeatRunEvents)
-        .where(and(eq(heartbeatRunEvents.runId, runId), gt(heartbeatRunEvents.seq, afterSeq)))
-        .orderBy(asc(heartbeatRunEvents.seq))
-        .limit(Math.max(1, Math.min(limit, 1000))),
+    getRetryExhaustedReason,
 
-    readLog: async (runId: string, opts?: { offset?: number; limitBytes?: number }) => {
-      const run = await getRun(runId);
+    readLog: async (
+      runOrLookup:
+        | string
+        | {
+            id: string;
+            companyId: string;
+            logStore: string | null;
+            logRef: string | null;
+            runtimeMode?: string | null;
+            status?: string;
+            logBytes?: number | null;
+          },
+      opts?: { offset?: number; limitBytes?: number; alignStartToRecord?: boolean; signal?: AbortSignal },
+    ) => {
+      const run =
+        typeof runOrLookup === "string"
+          ? await getRunLogAccess(runOrLookup)
+          : runOrLookup;
+      const runId =
+        typeof runOrLookup === "string" ? runOrLookup : runOrLookup.id;
       if (!run) throw notFound("Heartbeat run not found");
       if (!run.logStore || !run.logRef) throw notFound("Run log not found");
 
-      const result = await runLogStore.read(
+      if (!isRunLogStoreType(run.logStore)) throw notFound("Run log backend not supported");
+      const result = await readRecoverableRunLog(db, runLogStore,
         {
-          store: run.logStore as "local_file",
+          store: run.logStore,
           logRef: run.logRef,
         },
         opts,
+        run,
       );
 
       return {
@@ -2402,7 +5233,9 @@ export function heartbeatService(db: Db) {
         store: run.logStore,
         logRef: run.logRef,
         ...result,
-        content: redactCurrentUserText(result.content),
+        // Run-log chunks are already redacted before they are appended to the store.
+        // Rewriting the full chunk again on every poll creates avoidable string copies.
+        content: result.content,
       };
     },
 
@@ -2411,9 +5244,12 @@ export function heartbeatService(db: Db) {
       source: "timer" | "assignment" | "on_demand" | "automation" = "on_demand",
       contextSnapshot: Record<string, unknown> = {},
       triggerDetail: "manual" | "ping" | "callback" | "system" = "manual",
-      actor?: { actorType?: "user" | "agent" | "system"; actorId?: string | null },
+      actor?: {
+        actorType?: "user" | "agent" | "system";
+        actorId?: string | null;
+      },
     ) =>
-      enqueueWakeup(agentId, {
+      trackWakeup(agentId, {
         source,
         triggerDetail,
         contextSnapshot,
@@ -2421,130 +5257,265 @@ export function heartbeatService(db: Db) {
         requestedByActorId: actor?.actorId ?? null,
       }),
 
-    wakeup: enqueueWakeup,
+    wakeup: trackWakeup,
+    resumeDeferredExecutionReceipts: heartbeatQueue.resumeDeferredExecutionReceipts,
+    dispatchPendingNativeStatusWakeups,
+    triggerIssueMonitor,
 
+    reportRunActivity: clearDetachedRunWarning,
+    registerExternalConversationSettlementWork: (
+      coordinator: Parameters<ReturnType<typeof externalConversationSettlementWork>["register"]>[0], canRun: () => boolean,
+    ) => externalConversationSettlementWork(db).register(coordinator,
+      () => canRun() && readTaskDrain(new Date()) === null,
+      async () => {
+        const state = await getSchedulingSuppression(true);
+        return !state.suppressed || state.reason === "task_drain";
+      }),
+    registerNativeRecoveryNoticeWork: (
+      coordinator: Parameters<ReturnType<typeof nativeRecoveryNoticeWork>["register"]>[0], canRun: () => boolean,
+    ) => nativeRecoveryNoticeWork(db).register(coordinator,
+      () => canRun() && readTaskDrain(new Date()) === null,
+      async () => {
+        const state = await getSchedulingSuppression(true);
+        return !state.suppressed || state.reason === "task_drain";
+      }),
+    registerNativeRunProjectionWork: (
+      coordinator: Parameters<ReturnType<typeof nativeRunProjectionWork>["register"]>[0], canRun: () => boolean,
+    ) => nativeRunProjectionWork(db).register(coordinator,
+      () => canRun() && readTaskDrain(new Date()) === null,
+      async () => {
+        const state = await getSchedulingSuppression(true);
+        return !state.suppressed || state.reason === "task_drain";
+      }),
+    registerNativeResultCommitWork: (
+      coordinator: Parameters<ReturnType<typeof nativeResultCommitWork>["register"]>[0], canRun: () => boolean,
+    ) => nativeResultCommitWork(db).register(coordinator,
+      () => canRun() && readTaskDrain(new Date()) === null,
+      async () => {
+        const state = await getSchedulingSuppression(true);
+        return !state.suppressed || state.reason === "task_drain";
+      }),
+    registerNativeEnvironmentSettlementWork: (
+      coordinator: Parameters<typeof registerNativeEnvironmentSettlementWork>[0], canRun: () => boolean,
+    ) => registerNativeEnvironmentSettlementWork(coordinator,
+      () => canRun() && readTaskDrain(new Date()) === null,
+      async () => {
+        const state = await getSchedulingSuppression(true);
+        return !state.suppressed || state.reason === "task_drain";
+      }),
+    registerNativeWorkspaceFinalizationWork: (
+      coordinator: Parameters<typeof registerNativeWorkspaceFinalizationWork>[0], canRun: () => boolean,
+    ) => registerNativeWorkspaceFinalizationWork(coordinator,
+      () => canRun() && readTaskDrain(new Date()) === null,
+      async () => {
+        const state = await getSchedulingSuppression(true);
+        return !state.suppressed || state.reason === "task_drain";
+      }),
+    registerRetainedNativeSessionCleanupWork: (
+      coordinator: Parameters<typeof registerRetainedNativeSessionCleanupWork>[0], canRun: () => boolean,
+    ) => registerRetainedNativeSessionCleanupWork(coordinator, () => canRun() && readTaskDrain(new Date()) === null),
+    registerNativeStatusReassessmentWork: (coordinator: Parameters<ReturnType<typeof nativeStatusReassessmentWork>["register"]>[0], canRun: () => boolean) =>
+      nativeStatusReassessmentWork(db).register(coordinator, () => canRun() && readTaskDrain(new Date()) === null),
+    registerNativeReviewResponseWork: (coordinator: Parameters<typeof registerNativeReviewResponseWork>[1], canRun: () => boolean) =>
+      registerNativeReviewResponseWork(db, coordinator, () => canRun() && readTaskDrain(new Date()) === null),
+    registerNativeResponsePresentationWork: (coordinator: Parameters<typeof registerNativeResponsePresentationWork>[1], canRun: () => boolean) =>
+      registerNativeResponsePresentationWork(db, coordinator, () => canRun() && readTaskDrain(new Date()) === null),
+    registerNativePendingEffectWork: (coordinator: Parameters<typeof registerNativePendingEffectWork>[1], canRun: () => boolean) =>
+      registerNativePendingEffectWork(db, coordinator, () => canRun() && readTaskDrain(new Date()) === null),
+    registerUnsafeWorkspaceExportWork: (coordinator: Parameters<typeof registerUnsafeWorkspaceExportWork>[1], canRun: () => boolean) =>
+      registerUnsafeWorkspaceExportWork(db, coordinator, () => canRun() && readTaskDrain(new Date()) === null),
+    registerAutomaticCompletionReviewWork: (coordinator: Parameters<typeof registerAutomaticCompletionReviewWork>[1], canRun: () => boolean) =>
+      registerAutomaticCompletionReviewWork(db, coordinator, () => canRun() && readTaskDrain(new Date()) === null),
+    registerObsoletePolicyReviewWork: (coordinator: Parameters<typeof registerObsoletePolicyReviewWork>[1], canRun: () => boolean) =>
+      registerObsoletePolicyReviewWork(db, coordinator, () => canRun() && readTaskDrain(new Date()) === null),
+    registerCancelledWorkspacePreservationWork: (
+      coordinator: Parameters<typeof registerCancelledWorkspacePreservationWork>[1], canRun: () => boolean,
+    ) => registerCancelledWorkspacePreservationWork(db, coordinator,
+      () => canRun() && readTaskDrain(new Date()) === null,
+      async () => {
+        const state = await getSchedulingSuppression(true);
+        return !state.suppressed || state.reason === "task_drain";
+      }),
+    registerStoppedInstructionCollectionWork: (
+      coordinator: Parameters<typeof instructionCopies.registerStoppedCollectionWork>[0], canRun: () => boolean,
+    ) => instructionCopies.registerStoppedCollectionWork(coordinator,
+      () => canRun() && readTaskDrain(new Date()) === null,
+      async () => {
+        const state = await getSchedulingSuppression(true);
+        return !state.suppressed || state.reason === "task_drain";
+      }),
+    registerInstructionDirectoryCleanupWork: (
+      coordinator: Parameters<typeof instructionCopies.registerDirectoryCleanupWork>[0], canRun: () => boolean,
+    ) => instructionCopies.registerDirectoryCleanupWork(coordinator,
+      () => canRun() && readTaskDrain(new Date()) === null,
+      async () => {
+        const state = await getSchedulingSuppression(true);
+        return !state.suppressed || state.reason === "task_drain";
+      }),
+    registerCapturedInstructionCommitWork: (
+      coordinator: Parameters<typeof instructionCopies.registerCapturedCommitWork>[0], canRun: () => boolean,
+    ) => instructionCopies.registerCapturedCommitWork(coordinator,
+      () => canRun() && readTaskDrain(new Date()) === null,
+      async () => {
+        const state = await getSchedulingSuppression(true);
+        return !state.suppressed || state.reason === "task_drain";
+      }),
+    registerScheduledRetryCancellationWork: (
+      coordinator: Parameters<typeof registerScheduledRetryCancellationWork>[0], canRun: () => boolean,
+    ) => registerScheduledRetryCancellationWork(coordinator,
+      () => canRun() && readTaskDrain(new Date()) === null,
+      async () => {
+        const state = await getSchedulingSuppression(true);
+        return !state.suppressed || state.reason === "task_drain";
+      }),
+
+    prepareHotRestartShutdown,
+    reconcileHotRestartAdoption,
+    recoverNativeRunsAfterRestart,
     reapOrphanedRuns,
+    sweepOrphanedActiveLeases,
+    sweepPendingCleanupLeases,
+    // Override-aware scheduling-suppression check (honors the worktree
+    // run-execution experimental setting). Callers outside the service that
+    // gate on suppression should prefer this over the env-only resolver.
+    resolveSchedulingSuppression: getSchedulingSuppression,
+    drainRunningRunsForShutdown,
+    handOffNativeRunsForShutdown,
+    drainActiveRunExecutions,
+    scheduleNativeSessionResumeDispatch,
+    startTaskDrain,
+    stopTaskDrain,
+    getTaskDrainStatus,
+    prepareIdleWarmNativeSessionsForSleep,
+    readUpgradeReadiness: () => readUpgradeReadiness(db, { activeRunIds: activeRunExecutions,
+      counters: () => ({ ...getTaskDrainStatus(), unsavedWakes: unsavedWakeAdmissionCount() }) }),
+    computeTaskDrain,
+    applyTaskDrain,
 
-    tickTimers: async (now = new Date()) => {
-      const allAgents = await db.select().from(agents);
-      let checked = 0;
-      let enqueued = 0;
-      let skipped = 0;
+    registerResidualRecoveryWork: (coordinator: Parameters<typeof registerResidualRecoveryOwner>[0], canRun: () => boolean) =>
+      registerResidualRecoveryOwner(coordinator, () => canRun() && readTaskDrain(new Date()) === null,
+        async () => !(await getSchedulingSuppression(true)).suppressed),
+    registerActiveRunSilenceWork: (coordinator: Parameters<typeof recovery.registerActiveRunSilenceWork>[0], canRun: () => boolean) =>
+      recovery.registerActiveRunSilenceWork(coordinator, () => canRun() && readTaskDrain(new Date()) === null,
+        async scope => recovery.scanSilentActiveRuns({ ...scope, issueCreatedAtGte: await getWorktreeExecutionCutoff() }),
+        async () => !(await getSchedulingSuppression(true)).suppressed),
+    registerDeferredReceiptWork: (coordinator: Parameters<typeof registerDeferredReceiptWork>[1], canRun: () => boolean) =>
+      registerDeferredReceiptWork(db, coordinator, {
+        resume: scope => heartbeatQueue.resumeDeferredExecutionReceipts(scope),
+        settleTaskChat: scope => reconcileTaskChatRetryReceipts(db, { ...scope, settleOnly: true }),
+        createNativeBatch: heartbeatQueue.createNativeStatusWakeBatch,
+        schedulingSuppressed: async () => (await getSchedulingSuppression(true)).suppressed,
+        subscribeRefresh: refresh => {
+          const unsubscribe = [subscribeTaskDrainChanges(refresh), subscribeTaskDrainExpiry(refresh)];
+          return () => { for (const stop of unsubscribe) stop(); };
+        },
+      }, () => canRun() && readTaskDrain(new Date()) === null),
+    readIdleWatchdogSchedule: taskWatchdogs.readIdleSchedule,
+    registerProviderLimitResumeWork: (coordinator: Parameters<typeof registerProviderLimitResumeWork>[1], canRun: () => boolean,
+      prepareChatRetry?: () => PrepareChatRetry | undefined) =>
+      registerProviderLimitResumeWork(db, coordinator, {
+        resume: (companyId, requestId) => runControl.resumeTaskRetry(companyId, requestId),
+        schedulingSuppressed: async () => (await getSchedulingSuppression(true)).suppressed,
+        prepareChatRetry,
+      }, () => canRun() && readTaskDrain(new Date()) === null),
+    registerIssueStateRecoveryWork: (coordinator: Parameters<typeof registerIssueRecoveryWork>[1], canRun: () => boolean,
+      options?: Parameters<typeof registerIssueRecoveryWork>[4]) =>
+      registerIssueRecoveryWork(db, coordinator, {
+        stranded: scope => reconcileStrandedAssignedIssues({ ...scope, skipExternalConversationSettlement: true, skipRelatedRecovery: true }),
+        orphanBlockers: recovery.reconcileUnassignedBlockingIssues,
+        recoveryActions: recovery.reconcileActiveRecoveryActions,
+        dependencies: reconcileResolvedDependencyWakes,
+        locks: sweepStaleIssueLocks,
+        watchdogs: reconcileTaskWatchdogs,
+        assignedWork: {
+          listSuspects: async (scope, cursor, limit) => recovery.assignedWork.listSuspects(
+            { ...scope, createdAfter: await getWorktreeExecutionCutoff() }, cursor, limit),
+          prefetchBatch: recovery.assignedWork.prefetchBatch,
+          checkIssue: recovery.assignedWork.checkIssue,
+        },
+        schedulingSuppressed: async () => (await getSchedulingSuppression(true)).suppressed,
+      }, () => canRun() && readTaskDrain(new Date()) === null, options),
+    registerRunDispatchWork: (coordinator: Parameters<typeof registerRunDispatchWork>[0], canRun: () => boolean) =>
+      registerRunDispatchWork(coordinator, runDispatchWorkOwner, () => canRun() && readTaskDrain(new Date()) === null),
+    registerQueuedRunDispatchWork: (coordinator: Parameters<typeof registerQueuedRunDispatchWork>[0], canRun: () => boolean) =>
+      registerQueuedRunDispatchWork(coordinator, runDispatchWorkOwner, () => canRun() && readTaskDrain(new Date()) === null),
+    registerScheduledRetryDispatchWork: (coordinator: Parameters<typeof registerScheduledRetryDispatchWork>[0], canRun: () => boolean) =>
+      registerScheduledRetryDispatchWork(coordinator, runDispatchWorkOwner, () => canRun() && readTaskDrain(new Date()) === null),
+    promoteDueScheduledRetries,
+    retryScheduledRetryNow,
 
-      for (const agent of allAgents) {
-        if (agent.status === "paused" || agent.status === "terminated" || agent.status === "pending_approval") continue;
-        const policy = parseHeartbeatPolicy(agent);
-        if (!policy.enabled || policy.intervalSec <= 0) continue;
+    resumeQueuedRuns,
 
-        checked += 1;
-        const baseline = new Date(agent.lastHeartbeatAt ?? agent.createdAt).getTime();
-        const elapsedMs = now.getTime() - baseline;
-        if (elapsedMs < policy.intervalSec * 1000) continue;
+    resumeQueuedRunsAfterDrain,
 
-        const run = await enqueueWakeup(agent.id, {
-          source: "timer",
-          triggerDetail: "system",
-          reason: "heartbeat_timer",
-          requestedByActorType: "system",
-          requestedByActorId: "heartbeat_scheduler",
-          contextSnapshot: {
-            source: "scheduler",
-            reason: "interval_elapsed",
-            now: now.toISOString(),
-          },
-        });
-        if (run) enqueued += 1;
-        else skipped += 1;
-      }
+    resumeFreshQueuedRunsAtStartup,
 
-      return { checked, enqueued, skipped };
+    resumeQueuedRunsForAgent: async (companyId: string, agentId: string) => {
+      const agent = await getAgent(agentId);
+      if (!agent || agent.companyId !== companyId) return [];
+      return startNextQueuedRunForAgent(agentId);
     },
 
-    cancelRun: async (runId: string) => {
-      const run = await getRun(runId);
-      if (!run) throw notFound("Heartbeat run not found");
-      if (run.status !== "running" && run.status !== "queued") return run;
+    scheduleBoundedRetry,
 
-      const running = runningProcesses.get(run.id);
-      if (running) {
-        running.child.kill("SIGTERM");
-        const graceMs = Math.max(1, running.graceSec) * 1000;
-        setTimeout(() => {
-          if (!running.child.killed) {
-            running.child.kill("SIGKILL");
-          }
-        }, graceMs);
-      }
+    reconcileStrandedAssignedIssues,
+    checkAssignedWorkInvariant: recovery.assignedWork.checkIssue,
+    reportAssignedWorkInvariant: recovery.assignedWork.report,
+    recoverPendingSessionGoalActions,
+    recoverActiveSessionGoals,
 
-      const cancelled = await setRunStatus(run.id, "cancelled", {
-        finishedAt: new Date(),
-        error: "Cancelled by control plane",
-        errorCode: "cancelled",
-      });
+    terminalizeRunOnLeaseRelease,
 
-      await setWakeupStatus(run.wakeupRequestId, "cancelled", {
-        finishedAt: new Date(),
-        error: "Cancelled by control plane",
-      });
+    releaseEnvironmentLeasesForRun,
+    resumeRemoteStopComments,
+    resumeTaskRetry: runControl.resumeTaskRetry,
+    resumeQueuedCommentInterrupt,
+    resumeExecutionWaitComments,
 
-      if (cancelled) {
-        await appendRunEvent(cancelled, 1, {
-          eventType: "lifecycle",
-          stream: "system",
-          level: "warn",
-          message: "run cancelled",
-        });
-        await releaseIssueExecutionAndPromote(cancelled);
-      }
+    sweepStaleIssueLocks,
 
-      runningProcesses.delete(run.id);
-      await finalizeAgentStatus(run.agentId, "cancelled");
-      await startNextQueuedRunForAgent(run.agentId);
-      return cancelled;
-    },
+    reconcileResolvedDependencyWakes,
 
-    cancelActiveForAgent: async (agentId: string) => {
-      const runs = await db
-        .select()
-        .from(heartbeatRuns)
-        .where(and(eq(heartbeatRuns.agentId, agentId), inArray(heartbeatRuns.status, ["queued", "running"])));
+    scanSilentActiveRuns,
 
-      for (const run of runs) {
-        await setRunStatus(run.id, "cancelled", {
-          finishedAt: new Date(),
-          error: "Cancelled due to agent pause",
-          errorCode: "cancelled",
-        });
+    reconcileTaskWatchdogs,
+    reconcileCostAccounting,
 
-        await setWakeupStatus(run.wakeupRequestId, "cancelled", {
-          finishedAt: new Date(),
-          error: "Cancelled due to agent pause",
-        });
+    buildRunOutputSilence,
+    buildRunOutputSilences,
 
-        const running = runningProcesses.get(run.id);
-        if (running) {
-          running.child.kill("SIGTERM");
-          runningProcesses.delete(run.id);
-        }
-        await releaseIssueExecutionAndPromote(run);
-      }
+    tickTimers,
+    tickAgentTimers,
+    nextAgentTimerAt,
+    tickIssueMonitors,
+    nextIssueMonitorAt,
 
-      return runs.length;
-    },
+    cancelRun: (runId: string, reason?: string, options?: CancelRunOptions) =>
+      cancelRunInternal(runId, reason, options),
 
-    getActiveRunForAgent: async (agentId: string) => {
-      const [run] = await db
-        .select()
-        .from(heartbeatRuns)
-        .where(
-          and(
-            eq(heartbeatRuns.agentId, agentId),
-            eq(heartbeatRuns.status, "running"),
-          ),
-        )
-        .orderBy(desc(heartbeatRuns.startedAt))
-        .limit(1);
-      return run ?? null;
-    },
+    /**
+     * Pause-only. Emits errorCode "agent_paused" unconditionally; its sole caller is the
+     * agent pause route. For non-pause cancellations use cancelRun, or call the internal
+     * cancelActiveForAgentInternal(agentId, reason, errorCode) with an explicit errorCode.
+     */
+    cancelActiveForAgent: (agentId: string, reason?: string) =>
+      cancelActiveForAgentInternal(agentId, reason, "agent_paused"),
+
+    cancelInvocationsForAgents: (agentIds: string[], reason: string) =>
+      cancelInvocationsForAgentsInternal(agentIds, reason),
+
+    cancelBudgetScopeWork,
+
+    getRunIssueSummary,
+
+    getRunIssueControl,
+
+    getActiveRunIssueControlForAgent,
+
+    getActiveRunForAgent,
+
+    getQueuedAssignmentRunForIssue,
+
+    getActiveRunIssueSummaryForAgent,
   };
 }

@@ -7,6 +7,7 @@ import {
   asNumber,
   parseObject,
 } from "../utils.js";
+import { guardedHttpAdapterFetch } from "./remote-fetch.js";
 
 export async function execute(
   ctx: AdapterExecutionContext,
@@ -20,7 +21,14 @@ export async function execute(
 
   const method = asString(config.method, "POST").toUpperCase();
   const timeoutMs = asNumber(config.timeoutMs, 120000);
-  const headers = parseObject(config.headers) as Record<string, string>;
+
+  // Prevent caller-supplied run-id headers.
+  const headers = Object.fromEntries(
+    Object.entries(
+      parseObject(config.headers) as Record<string, string>,
+    ).filter(([name]) => name.toLowerCase() !== "x-paperclip-run-id"),
+  );
+
   const payloadTemplate = parseObject(config.payloadTemplate);
 
   const body = {
@@ -28,6 +36,10 @@ export async function execute(
     agentId: agent.id,
     runId,
     context,
+    connectionInstructions: context.connectionInstructions ?? null,
+    ...(ctx.runtimeTools
+      ? { paperclipRuntimeTools: ctx.runtimeTools }
+      : {}),
   };
 
   const controller = new AbortController();
@@ -39,12 +51,16 @@ export async function execute(
   try {
     await onLog("stdout", `HTTP ${method} ${url}\n`);
 
-    const res = await fetch(url, {
+    // Notify Paperclip before waiting for the remote endpoint.
+    ctx.onDispatch?.();
+
+    const res = await guardedHttpAdapterFetch(url, {
       method,
       headers: {
         "content-type": "application/json",
         accept: "application/json, text/plain, */*",
         ...headers,
+        "x-paperclip-run-id": runId,
       },
       body: JSON.stringify(body),
       ...(timer ? { signal: controller.signal } : {}),
@@ -99,11 +115,22 @@ export async function execute(
         response: responseBody,
       },
     };
-  } catch (error) {
-    if (controller.signal.aborted) {
-      throw new Error(`HTTP request timed out after ${timeoutMs}ms`);
+  } catch (err) {
+    if (
+      timer &&
+      err instanceof Error &&
+      (err.name === "AbortError" || controller.signal.aborted)
+    ) {
+      return {
+        exitCode: null,
+        signal: null,
+        timedOut: true,
+        errorMessage: `HTTP ${method} ${url} timed out after ${timeoutMs}ms`,
+        errorCode: "timeout",
+      };
     }
-    throw error;
+
+    throw err;
   } finally {
     if (timer) clearTimeout(timer);
   }

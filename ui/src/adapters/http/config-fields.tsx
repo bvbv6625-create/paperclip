@@ -1,3 +1,5 @@
+import { uiStyle } from "@/lib/ui-refresh";
+import { configFieldsForSection } from "../config-sections";
 import type { AdapterConfigFieldsProps } from "../types";
 import {
   Field,
@@ -6,9 +8,10 @@ import {
 } from "../../components/agent-config-primitives";
 
 const inputClass =
-  "w-full rounded-md border border-border px-2.5 py-1.5 bg-transparent outline-none text-sm font-mono placeholder:text-muted-foreground/40";
+  `w-full rounded-md border ${uiStyle("border-border px-2.5 py-1.5 bg-transparent outline-none text-sm font-mono placeholder:text-muted-foreground/40", "field-outline px-2.5 py-1.5 bg-transparent text-sm font-mono")}`;
 
 export function HttpConfigFields({
+  section,
   isCreate,
   values,
   set,
@@ -16,7 +19,7 @@ export function HttpConfigFields({
   eff,
   mark,
 }: AdapterConfigFieldsProps) {
-  return (
+  return configFieldsForSection(section, (
     <>
       <Field label="Webhook URL" hint={help.webhookUrl}>
         <DraftInput
@@ -47,7 +50,9 @@ export function HttpConfigFields({
               : eff(
                   "adapterConfig",
                   "payloadTemplate",
-                  JSON.stringify(config.payloadTemplate ?? {}, null, 2),
+                  config.payloadTemplate
+                    ? JSON.stringify(config.payloadTemplate, null, 2)
+                    : "",
                 )
           }
           onCommit={(v) =>
@@ -55,10 +60,7 @@ export function HttpConfigFields({
               ? set!({ payloadTemplateJson: v })
               : (() => {
                   try {
-                    const parsed = v.trim() ? JSON.parse(v) : {};
-                    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-                      throw new Error("Expected a JSON object");
-                    }
+                    const parsed = v.trim() ? JSON.parse(v) : undefined;
                     mark("adapterConfig", "payloadTemplate", parsed);
                   } catch (error) {
                     throw new Error(
@@ -73,5 +75,5 @@ export function HttpConfigFields({
         />
       </Field>
     </>
-  );
+  ));
 }
