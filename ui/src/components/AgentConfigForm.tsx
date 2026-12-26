@@ -4844,6 +4844,17 @@ export function AdapterEnvironmentResult({ result }: { result: AdapterEnvironmen
 
 /* ---- Internal sub-components ---- */
 
+const ENABLED_ADAPTER_TYPES = new Set(["http", "claude_local", "codex_local", "gemini_local", "opencode_local", "cursor"]);
+
+/** Display list includes all real adapter types plus UI-only coming-soon entries. */
+const ADAPTER_DISPLAY_LIST: { value: string; label: string; comingSoon: boolean }[] = [
+  ...AGENT_ADAPTER_TYPES.map((t) => ({
+    value: t,
+    label: adapterLabels[t] ?? t,
+    comingSoon: !ENABLED_ADAPTER_TYPES.has(t),
+  })),
+];
+
 export function AdapterTypeDropdown({
   value,
   onChange,

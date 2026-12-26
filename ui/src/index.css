@@ -1,6 +1,7 @@
 @import "./motion-tokens.css";
-@import "tailwindcss";
-@plugin "@tailwindcss/typography";
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
 
 /* offline-recovery:start */
 .paperclip-offline {
@@ -7862,3 +7863,4 @@ html[data-design-proposal] .agent-markdown-name-field [data-slot="input"],
 .unified-label-dot {
   background-color: var(--ul-dot);
 }
+
