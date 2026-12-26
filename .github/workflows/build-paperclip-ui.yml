@@ -1,0 +1,43 @@
+
+name: Build Paperclip UI v0.3.1
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout exact Paperclip commit
+        uses: actions/checkout@v4
+        with:
+          ref: 63c62e3ada077bac45292f3d2779bd48a8831cda
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build UI and prepare server assets
+        run: bash scripts/prepare-server-ui-dist.sh
+
+      - name: Verify UI output
+        run: test -s server/ui-dist/index.html
+
+      - name: Upload UI artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: paperclip-v031-server-ui-dist
+          path: server/ui-dist/
+          if-no-files-found: error
+          retention-days: 7
